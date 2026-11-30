@@ -24,6 +24,7 @@ Visitors browse a curated directory of tools (store builders, suppliers, ad spy 
 - [The AI Chat Assistant (Groq)](#the-ai-chat-assistant-groq)
 - [Adding Your Affiliate Links](#adding-your-affiliate-links)
 - [Security Notes](#security-notes)
+- [Oracle deployment](deploy/README.md)
 - [Troubleshooting](#troubleshooting)
 - [License](#license)
 

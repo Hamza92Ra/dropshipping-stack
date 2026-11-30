@@ -26,6 +26,7 @@ phpForApache.ini
 # Any DB dumps you export locally — could contain real user emails/passwords
 *.sql
 !schema.sql
+!tests/fixtures/catalog.sql
 !database/migrations/*.sql
 
 # If you ever add file uploads (product images, avatars, etc.)

@@ -139,6 +139,10 @@ ErrorDocument 404 /404.php
         Header set Pragma "no-cache"
     </FilesMatch>
 
+    <Files "release.txt">
+        Header always set Cache-Control "no-store, max-age=0"
+    </Files>
+
     # CSS & JS: public cache 1 month (2592000s)
     <FilesMatch "\.(css|js)$">
         Header set Cache-Control "public, max-age=2592000"

@@ -18,7 +18,11 @@ RUN apt-get update \
 
 WORKDIR /var/www/html
 COPY . .
-RUN cp config.example.php config.php \
+ARG RELEASE_SHA
+LABEL org.opencontainers.image.revision=${RELEASE_SHA}
+RUN printf '%s' "$RELEASE_SHA" | grep -Eq '^[0-9a-f]{40}$' \
+    && printf '%s\n' "$RELEASE_SHA" > assets/release.txt \
+    && cp config.example.php config.php \
     && install -m 0644 php-security.ini /usr/local/etc/php/conf.d/99-dropshipping.ini \
     && rm php-security.ini
 
@@ -27,4 +31,5 @@ EXPOSE 80
 # Apache workers need to traverse the image document root.
 RUN find /var/www/html -type d -exec chmod 0755 {} + \
     && find /var/www/html -type f -exec chmod 0644 {} + \
+    && apache2ctl -t \
     && su -s /bin/sh www-data -c "test -r /var/www/html/.htaccess && test -r /var/www/html/config.php"
