@@ -15,11 +15,11 @@ database=ds_final_20261129204135
 smoke=/usr/local/libexec/dropshipping-smoke
 catalog=/usr/local/libexec/dropshipping-catalog.sql
 self=/usr/local/sbin/dropshipping-deploy
+release_auth=/usr/local/libexec/dropshipping-release-auth.sh
 
 report() { printf '%s\n' "$*" >&3; }
 fail() { report "$*"; exit 1; }
 valid_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
-valid_digest() { [[ "$1" =~ ^[0-9a-f]{64}$ ]]; }
 valid_receipt() { [[ "$1" =~ ^release-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{10}$ ]]; }
 
 compose() {
@@ -115,23 +115,35 @@ with tarfile.open(archive, "r:gz") as saved:
 PY
 }
 
-verify_checksum() {
-    local file=$1 expected=$2 actual
-    [[ -f "$file" && ! -L "$file" ]] || return 1
-    actual=$(sha256sum "$file") || return 1
-    [[ "${actual%% *}" == "$expected" ]]
+release_api() {
+    curl --noproxy '*' --fail --silent --connect-timeout 5 --max-time 15 \
+        "https://api.github.com/repos/$release_repo/$1"
+}
+
+approved_zip_digest() {
+    local artifact run=$1 sha=$2
+    release_authorize "$run" "$sha" || return 1
+    artifact=$(release_artifact "$run" "dropshipping-stack-$sha") || return 1
+    printf '%s\n' "${artifact##*$'\t'}"
 }
 
 receive() {
-    local sha=$1 digest=$2 config_id=$3 upload
-    upload=$(mktemp "$state/inbox/.upload.XXXXXXXX")
-    trap 'rm -f -- "$upload"' EXIT
-    # Bound size and time before writing an untrusted stream to disk.
-    timeout 600 head -c 419430401 > "$upload" || fail 'Image upload timed out.'
-    [[ "$(stat -c %s "$upload")" -le 419430400 ]] || fail 'Image archive exceeds 400 MiB.'
-    verify_checksum "$upload" "$digest" || fail 'Image archive checksum mismatch.'
-    check_archive "$upload" "dropshipping-stack:$sha" "$config_id" || fail 'Image archive metadata mismatch.'
-    mv -T -- "$upload" "$state/inbox/$digest.tar.gz"
+    local run=$1 sha=$2 zip_digest upload image_id archive_sha
+    zip_digest=$(approved_zip_digest "$run" "$sha") || fail 'GitHub release approval or artifact could not be verified.'
+    upload=$(mktemp -d "$state/inbox/.upload.XXXXXXXX")
+    trap 'rm -rf -- "$upload"' EXIT
+    # Bound size and time before writing the image to disk.
+    timeout 600 head -c 419430401 > "$upload/release.zip" || fail 'Image upload timed out.'
+    [[ "$(stat -c %s "$upload/release.zip")" -le 419430400 ]] || fail 'Image package exceeds 400 MiB.'
+    release_checksum "$upload/release.zip" "$zip_digest" || fail 'GitHub artifact digest mismatch.'
+    release_unpack "$upload/release.zip" "$upload" || fail 'GitHub artifact contents mismatch.'
+    image_id=$(<"$upload/image.id")
+    check_archive "$upload/image.tar.gz" "dropshipping-stack:$sha" "${image_id#sha256:}" || fail 'Image archive metadata mismatch.'
+    rm -- "$upload/release.zip"
+    archive_sha=$(sha256sum "$upload/image.tar.gz")
+    printf '%s\n' "${archive_sha%% *}" > "$upload/image.sha256"
+    rm -rf -- "$state/inbox/$zip_digest"
+    mv -T -- "$upload" "$state/inbox/$zip_digest"
     trap - EXIT
     report 'Verified image archive received.'
 }
@@ -270,15 +282,21 @@ finish_deployment() {
 }
 
 deploy() {
-    local sha=$1 digest=$2 config_id=$3 archive id previous previous_config revision tag current
+    local run=$1 sha=$2 zip_digest staging archive config_id id previous previous_config revision tag current
     [[ ! -e "$state/pending" ]] || fail 'A previous activation needs recovery.'
     work=$(mktemp -d "$state/.work.XXXXXXXX")
     stage='production preflight'
     trap finish_deployment EXIT
     trap 'exit 1' HUP INT TERM
+    zip_digest=$(approved_zip_digest "$run" "$sha") || fail 'GitHub release approval or artifact could not be verified.'
+    staging="$state/inbox/$zip_digest"
+    archive="$staging/image.tar.gz"
+    [[ -f "$staging/image.sha256" && -f "$staging/image.id" ]] || fail 'Approved image package is missing.'
+    release_checksum "$archive" "$(<"$staging/image.sha256")" || fail 'Approved image archive changed.'
+    config_id=$(<"$staging/image.id")
+    [[ "$config_id" =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'Invalid image ID.'
+    config_id=${config_id#sha256:}
     find_services
-    archive="$state/inbox/$digest.tar.gz"
-    verify_checksum "$archive" "$digest" || fail 'Approved image archive is missing or changed.'
     tag="dropshipping-stack:$sha"
     id=$(website_id "$tag")
     previous=$(inspect_app '{{.Image}}' "$id")
@@ -320,6 +338,7 @@ deploy() {
     report 'Isolated database and private HTTP checks passed.'
 
     stage='production activation'
+    release_main_head "$sha"
     cmp -s -- "$compose_file" "$backup/compose.yaml"
     cmp -s -- "$env_file" "$backup/app.env"
     printf '%s\n' "$receipt" > "$work/pending"
@@ -332,21 +351,22 @@ deploy() {
     rm -- "$state/pending"
     sync -f "$state"
     report "Release $sha passed production origin and public checks. Receipt $receipt."
-    rm -f -- "$archive"
+    rm -rf -- "$staging"
 }
 
 main() {
-    local action=${1:-} sha digest config_id receipt backup id
+    local action=${1:-} run sha receipt backup id
     shift || true
     exec 3>&1 >/dev/null 2>&1
     [[ $EUID == 0 ]] || fail 'The Oracle deployment helper requires root.'
     case "$action" in
         receive|start|deploy)
-            [[ $# == 3 ]] || fail 'Expected a commit SHA, archive checksum and image ID.'
-            sha=$1 digest=$2 config_id=$3
-            if ! valid_sha "$sha" || ! valid_digest "$digest" || ! valid_digest "$config_id"; then
-                fail 'Invalid release metadata.'
+            if [[ $# != 2 || ! "$1" =~ ^[0-9]+$ ]] || ! valid_sha "$2"; then
+                fail 'Expected a GitHub run ID and full commit SHA.'
             fi
+            run=$1 sha=$2
+            # shellcheck source=deploy/release-auth.sh
+            source "$release_auth"
             ;;
         rollback)
             if [[ $# != 1 ]] || ! valid_receipt "$1"; then fail 'Expected a valid release receipt.'; fi
@@ -356,11 +376,12 @@ main() {
     esac
     install -d -m 0700 -- "$state" "$state/inbox" "$state/backups"
     if [[ "$action" == start ]]; then
+        approved_zip_digest "$run" "$sha" >/dev/null || fail 'GitHub release approval or artifact could not be verified.'
         # The transaction continues if the operator's SSH session disconnects.
         systemd-run --wait --collect --quiet --unit=dropshipping-app-deploy \
             --property=StandardOutput=journal --property=StandardError=null \
             --property=RuntimeMaxSec=15min --property=TimeoutStopSec=4min \
-            "$self" deploy "$sha" "$digest" "$config_id" || fail 'Activation did not finish successfully. Check the deployment unit journal.'
+            "$self" deploy "$run" "$sha" || fail 'Activation did not finish successfully. Check the deployment unit journal.'
         report 'Production activation and checks succeeded. Receipt is in the deployment unit journal.'
         return
     fi
@@ -368,8 +389,8 @@ main() {
     exec 9>"$state/production.lock"
     flock -n 9 || fail 'Another production operation is running.'
     case "$action" in
-        receive) receive "$sha" "$digest" "$config_id" ;;
-        deploy) deploy "$sha" "$digest" "$config_id" ;;
+        receive) receive "$run" "$sha" ;;
+        deploy) deploy "$run" "$sha" ;;
         recover|rollback)
             if [[ "$action" == recover ]]; then
                 [[ -f "$state/pending" ]] || fail 'No interrupted activation is recorded.'

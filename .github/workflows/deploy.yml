@@ -47,7 +47,7 @@ jobs:
           docker build --platform linux/amd64 --build-arg "RELEASE_SHA=$GITHUB_SHA" --tag "$image" "$context"
           tests/ci-image.sh "$image" "$GITHUB_SHA"
       - name: Package the tested image
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
         run: |
           umask 077
           out="$RUNNER_TEMP/oracle-release"
@@ -56,14 +56,14 @@ jobs:
           docker image inspect --format '{{.Id}}' "$image" > "$out/image.id"
           docker save "$image" | gzip -1 > "$out/image.tar.gz"
       - name: Upload commit image
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: dropshipping-stack-${{ github.sha }}
+          name: ${{ github.event_name == 'pull_request' && 'ci-preview' || 'dropshipping-stack' }}-${{ github.sha }}
           path: ${{ runner.temp }}/oracle-release/
           if-no-files-found: error
           compression-level: 0
-          retention-days: 14
+          retention-days: ${{ github.event_name == 'pull_request' && 3 || 14 }}
 
   approve:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == 1
@@ -71,7 +71,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
-    environment: production
+    environment: Production
     steps:
       - name: Record approval for operator handoff
         run: |
