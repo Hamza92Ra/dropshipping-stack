@@ -73,6 +73,14 @@ TEST_APPROVAL_CASE=approved deploy/approved-release.sh 123 "$TEST_APPROVAL_SHA" 
 [[ "$(<"$tmp/ssh")" == $'receive\nstart' ]]
 echo 'Approval gate passed independent approval, stale commit, and artifact integrity checks.'
 
+# Check ZIP extraction with the runtime available on Oracle.
+(
+    source deploy/release-auth.sh
+    mkdir "$tmp/package"
+    release_unpack "$tmp/release.zip" "$tmp/package"
+    [[ "$(<"$tmp/package/image.tar.gz")" == "test payload" ]]
+)
+
 # Exercise the host entry points without a Docker daemon or a network connection.
 for mode in pr missing self rejected; do
     for request in receive deploy; do

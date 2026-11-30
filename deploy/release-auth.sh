@@ -36,12 +36,28 @@ release_artifact() {
 }
 
 release_unpack() {
-    local zip=$1 dir=$2 image_id
-    [[ "$(unzip -Z -1 "$zip" | LC_ALL=C sort)" == $'image.id\nimage.tar.gz' ]] || return 1
-    unzip -p "$zip" image.id > "$dir/image.id" || return 1
-    unzip -p "$zip" image.tar.gz > "$dir/image.tar.gz" || return 1
-    image_id=$(<"$dir/image.id")
-    [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+    python3 - "$1" "$2" <<'PYZIP'
+import re
+import shutil
+import sys
+import zipfile
+from pathlib import Path
+
+directory = Path(sys.argv[2])
+with zipfile.ZipFile(sys.argv[1]) as artifact:
+    if sorted(artifact.namelist()) != ["image.id", "image.tar.gz"]:
+        sys.exit(1)
+    if artifact.getinfo("image.id").file_size != 72:
+        sys.exit(1)
+    image_id = artifact.read("image.id")
+    if not re.fullmatch(rb"sha256:[0-9a-f]{64}\n", image_id):
+        sys.exit(1)
+    if not 0 < artifact.getinfo("image.tar.gz").file_size <= 400 * 1024**2:
+        sys.exit(1)
+    with artifact.open("image.tar.gz") as archive, (directory / "image.tar.gz").open("wb") as output:
+        shutil.copyfileobj(archive, output)
+    (directory / "image.id").write_bytes(image_id)
+PYZIP
 }
 
 release_checksum() {
