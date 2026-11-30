@@ -1,30 +1,14 @@
 <?php
 // Shared helper for sending verification emails
 
-use PHPMailer\PHPMailer\PHPMailer;
-use PHPMailer\PHPMailer\Exception;
+require_once __DIR__ . '/mailer.php';
 
-require_once __DIR__ . '/phpmailer/src/Exception.php';
-require_once __DIR__ . '/phpmailer/src/PHPMailer.php';
-require_once __DIR__ . '/phpmailer/src/SMTP.php';
-
-function sendVerificationEmail(string $email, string $token): bool {
-    $mail = new PHPMailer(true);
+function sendVerificationEmail(string $email, string $token): bool
+{
+    if (PHP_SAPI === 'cli-server' && getenv('APP_TEST_MAIL_SINK') === '1') return true;
     try {
-        $mail->SMTPDebug  = 2;                          // ← shows full SMTP log
-        $mail->Debugoutput = function($str, $level) {
-            error_log("SMTP: $str");                    // logs to PHP error log
-        };
-
-        $mail->isSMTP();
-        $mail->Host       = MAIL_HOST;
-        $mail->SMTPAuth   = true;
-        $mail->Username   = MAIL_USERNAME;
-        $mail->Password   = MAIL_PASSWORD;
-        $mail->SMTPSecure = PHPMailer::ENCRYPTION_STARTTLS;
-        $mail->Port       = MAIL_PORT;
-
-        $mail->setFrom(MAIL_FROM, MAIL_NAME);
+        $mail = smtp_mailer();
+        if (!$mail) return false;
         $mail->addAddress($email);
 
         $link = SITE_URL . '/verify-email.php?token=' . urlencode($token);
@@ -47,7 +31,7 @@ function sendVerificationEmail(string $email, string $token): bool {
           <h2 style="color:#121814;font-size:20px;font-weight:700;margin:0 0 12px">Verify your email address</h2>
           <p style="color:#666;font-size:14px;line-height:1.6;margin:0 0 28px">
             Thanks for signing up! Click the button below to verify your email.<br>
-            This link is valid for <strong>24 hours</strong>.
+            This link is valid for 24 hours.
           </p>
           <a href="' . $link . '"
              style="display:inline-block;padding:14px 36px;background:#121814;
@@ -71,13 +55,10 @@ function sendVerificationEmail(string $email, string $token): bool {
 </html>';
 
         $mail->send();
-        error_log("✅ Verification email sent successfully to: $email");
-        error_log("✅ Verification link: $link");
         return true;
 
-    } catch (Exception $e) {
-        error_log("❌ Verification email FAILED to: $email");
-        error_log("❌ PHPMailer error: " . $mail->ErrorInfo);
+    } catch (Throwable $e) {
+        error_log('Verification email delivery failed.');
         return false;
     }
 }

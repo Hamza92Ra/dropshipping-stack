@@ -1,0 +1,423 @@
+#!/usr/bin/env bash
+set +x
+set -Eeuo pipefail
+umask 077
+
+# These paths and service names match the verified Oracle cutover.
+state=/var/lib/dropshipping-deploy
+pointer=/opt/dropshipping-stack-active-release
+release_prefix=/opt/dropshipping-stack-release-
+env_file=/home/hamza/dropshipping-stack/.env
+project=dropshipping-stack
+socket=/run/dropshipping-tunnel/origin.sock
+network=dropshipping-stack_default
+database=ds_final_20261129204135
+smoke=/usr/local/libexec/dropshipping-smoke
+catalog=/usr/local/libexec/dropshipping-catalog.sql
+self=/usr/local/sbin/dropshipping-deploy
+release_auth=/usr/local/libexec/dropshipping-release-auth.sh
+
+report() { printf '%s\n' "$*" >&3; }
+fail() { report "$*"; exit 1; }
+valid_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
+valid_receipt() { [[ "$1" =~ ^release-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{10}$ ]]; }
+
+compose() {
+    local image=$1
+    shift
+    env -i PATH="$PATH" HOME="${HOME:?}" WEBSITE_IMAGE="$image" TRUSTED_REVERSE_PROXY_IPS="$gateway" \
+        docker compose --env-file "$env_file" -p "$project" -f "$compose_file" "$@"
+}
+
+inspect_app() { docker inspect --format "$1" "$2"; }
+db_client() {
+    docker exec -i "$db_id" sh -ec 'export MYSQL_PWD="$MARIADB_ROOT_PASSWORD"; exec mariadb -u root -NB "$@"' sh "$@"
+}
+
+find_services() {
+    local release
+    release=$(<"$pointer")
+    [[ "$release" == "$release_prefix"* && "${release#"$release_prefix"}" =~ ^[A-Za-z0-9-]+$ ]]
+    compose_file="$release/app/compose.yaml"
+    [[ -f "$compose_file" && -f "$env_file" && ! -L "$env_file" && "$(stat -c %a "$env_file")" == 600 ]]
+    gateway=$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "$network")
+    [[ "$gateway" =~ ^[0-9]+(\.[0-9]+){3}$ ]]
+    db_id=$(compose dropshipping-stack:unused ps -q db)
+    [[ -n "$db_id" && "$(inspect_app '{{.State.Health.Status}}' "$db_id")" == healthy ]]
+    [[ "$(inspect_app '{{json .HostConfig.PortBindings}}' "$db_id")" =~ ^(null|\{\})$ ]]
+    db_mount=$(inspect_app '{{range .Mounts}}{{if eq .Destination "/var/lib/mysql"}}{{.Type}}:{{.Name}}{{end}}{{end}}' "$db_id")
+    [[ "$db_mount" == "volume:${project}_mariadb_data" ]]
+}
+
+curl_checks() {
+    local revision=$1
+    "$smoke" origin "$socket" "$revision" && "$smoke" edge '' "$revision"
+}
+
+website_id() { compose "$1" ps -q website; }
+
+wait_website() {
+    local id image=$1 expected_id=$2 revision=$3
+    for ((i=0; i<45; i++)); do
+        id=$(website_id "$image") || return 1
+        if [[ -n "$id" && "$(inspect_app '{{.State.Health.Status}}' "$id")" == healthy ]]; then break; fi
+        sleep 2
+    done
+    [[ -n "$id" && "$(inspect_app '{{.State.Health.Status}}' "$id")" == healthy ]] || return 1
+    [[ "$(inspect_app '{{.Image}}' "$id")" == "$expected_id" ]] || return 1
+    [[ "$(inspect_app '{{json (index .HostConfig.PortBindings "80/tcp")}}' "$id")" == '[{"HostIp":"127.0.0.1","HostPort":"8081"}]' ]] || return 1
+    [[ "$(compose "$image" ps -q db)" == "$db_id" ]] || return 1
+    [[ "$(inspect_app '{{.State.Health.Status}}' "$db_id")" == healthy ]] || return 1
+    [[ "$(inspect_app '{{range .Mounts}}{{if eq .Destination "/var/lib/mysql"}}{{.Type}}:{{.Name}}{{end}}{{end}}' "$db_id")" == "$db_mount" ]] || return 1
+    app_environment_matches "$image" "$id" || return 1
+    for ((i=0; i<3; i++)); do
+        if curl_checks "$revision"; then return 0; fi
+        sleep 3
+    done
+    return 1
+}
+
+app_environment_matches() {
+    local image=$1 id=$2
+    # Compare the Compose settings to Docker in memory. No environment values are printed.
+    jq -e -n --arg database "$database" \
+        --slurpfile desired <(compose "$image" config --format json) \
+        --slurpfile actual <(inspect_app '{{json .Config.Env}}' "$id") '
+        $desired[0].services.website.environment as $settings
+        | ($actual[0] | map(capture("^(?<key>[^=]+)=(?<value>.*)$"; "s")) | from_entries) as $running
+        | $settings.DB_NAME == $database and $settings.DB_HOST == "db" and
+          ($settings.DB_USER | test("^ds_app_[0-9]{14}$")) and
+          ($settings.DB_PASSWORD | length > 0) and
+          ($settings | to_entries | all(. as $pair | $running[$pair.key] == ($pair.value | tostring)))
+    ' >/dev/null
+}
+
+check_archive() {
+    local archive=$1 tag=$2 expected=$3
+    python3 - "$archive" "$tag" "$expected" <<'PY'
+import hashlib
+import json
+import sys
+import tarfile
+
+archive, tag, expected = sys.argv[1:]
+with tarfile.open(archive, "r:gz") as saved:
+    manifest = json.load(saved.extractfile("manifest.json"))
+    if len(manifest) != 1 or manifest[0]["RepoTags"] != [tag]:
+        sys.exit(1)
+    config = saved.extractfile(manifest[0]["Config"]).read()
+    if hashlib.sha256(config).hexdigest() != expected:
+        sys.exit(1)
+    data = json.loads(config)
+    revision = data["config"]["Labels"]["org.opencontainers.image.revision"]
+    if (data["os"], data["architecture"], revision) != ("linux", "amd64", tag.split(":")[1]):
+        sys.exit(1)
+PY
+}
+
+release_api() {
+    curl --noproxy '*' --fail --silent --connect-timeout 5 --max-time 15 \
+        "https://api.github.com/repos/$release_repo/$1"
+}
+
+approved_zip_digest() {
+    local artifact run=$1 sha=$2
+    release_authorize "$run" "$sha" || return 1
+    artifact=$(release_artifact "$run" "dropshipping-stack-$sha") || return 1
+    printf '%s\n' "${artifact##*$'\t'}"
+}
+
+receive() {
+    local run=$1 sha=$2 zip_digest upload image_id archive_sha
+    zip_digest=$(approved_zip_digest "$run" "$sha") || fail 'GitHub release approval or artifact could not be verified.'
+    upload=$(mktemp -d "$state/inbox/.upload.XXXXXXXX")
+    trap 'rm -rf -- "$upload"' EXIT
+    # Bound size and time before writing the image to disk.
+    timeout 600 head -c 419430401 > "$upload/release.zip" || fail 'Image upload timed out.'
+    [[ "$(stat -c %s "$upload/release.zip")" -le 419430400 ]] || fail 'Image package exceeds 400 MiB.'
+    release_checksum "$upload/release.zip" "$zip_digest" || fail 'GitHub artifact digest mismatch.'
+    release_unpack "$upload/release.zip" "$upload" || fail 'GitHub artifact contents mismatch.'
+    image_id=$(<"$upload/image.id")
+    check_archive "$upload/image.tar.gz" "dropshipping-stack:$sha" "${image_id#sha256:}" || fail 'Image archive metadata mismatch.'
+    rm -- "$upload/release.zip"
+    archive_sha=$(sha256sum "$upload/image.tar.gz")
+    printf '%s\n' "${archive_sha%% *}" > "$upload/image.sha256"
+    rm -rf -- "$state/inbox/$zip_digest"
+    mv -T -- "$upload" "$state/inbox/$zip_digest"
+    trap - EXIT
+    report 'Verified image archive received.'
+}
+
+write_active_image() {
+    python3 - "$env_file" "$1" <<'PY'
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+path = Path(sys.argv[1])
+original = path.stat()
+data = path.read_bytes().splitlines(keepends=True)
+entries = [i for i, line in enumerate(data) if re.match(rb"^\s*(?:export\s+)?WEBSITE_IMAGE\s*=", line)]
+if len(entries) > 1:
+    raise SystemExit("Ambiguous image setting.")
+line = f"WEBSITE_IMAGE={sys.argv[2]}\n".encode()
+if entries:
+    data[entries[0]] = line
+else:
+    if data and not data[-1].endswith(b"\n"):
+        data[-1] += b"\n"
+    data.append(line)
+with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+    os.fchmod(handle.fileno(), original.st_mode & 0o777)
+    os.fchown(handle.fileno(), original.st_uid, original.st_gid)
+    handle.writelines(data)
+    handle.flush()
+    os.fsync(handle.fileno())
+    os.replace(handle.name, path)
+PY
+}
+
+restore_env() {
+    local temp
+    temp=$(mktemp "${env_file%/*}/.dropshipping-env.XXXXXXXX") || return 1
+    cp -p -- "$1" "$temp" && mv -T -- "$temp" "$env_file"
+}
+
+clean_trial() {
+    [[ -z "${trial:-}" ]] && return 0
+    if docker container inspect "$trial" >/dev/null 2>&1; then
+        docker rm -f "$trial" >/dev/null || return 1
+    fi
+    printf 'DROP USER IF EXISTS \x27%s\x27@\x27%%\x27; DROP DATABASE IF EXISTS \x60%s\x60;\n' "$trial" "$trial" | db_client || return 1
+    trial=''
+}
+
+test_candidate() {
+    local image=$1 sha=$2 password port
+    # Read schema metadata. All trial records and credentials are disposable.
+    trial="ds_trial_$(openssl rand -hex 8)"
+    report "Starting private trial $trial."
+    password=$(openssl rand -hex 24)
+    [[ -z "$(db_client -e "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='$database' AND TABLE_TYPE <> 'BASE TABLE'")" ]]
+    printf 'CREATE DATABASE \x60%s\x60 CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n' "$trial" | db_client
+    # The credential expands inside the existing database container.
+    # shellcheck disable=SC2016
+    timeout 35 docker exec "$db_id" sh -ec '
+        export MYSQL_PWD="$MARIADB_ROOT_PASSWORD"
+        exec mariadb-dump -u root --no-data --skip-lock-tables --skip-triggers --skip-routines --skip-events "$1"
+    ' sh "$database" | db_client "$trial"
+    {
+        cat "$catalog"
+        printf "CREATE USER '%s'@'%%' IDENTIFIED BY '%s'; GRANT SELECT, INSERT, UPDATE, DELETE ON \`%s\`.* TO '%s'@'%%';\n" \
+            "$trial" "$password" "$trial" "$trial"
+    } | db_client "$trial"
+    printf 'DB_HOST=db\nDB_NAME=%s\nDB_USER=%s\nDB_PASSWORD=%s\nAPP_HTTPS_ONLY=1\nAPP_DISABLE_OUTBOUND_EMAIL=1\nTRUSTED_REVERSE_PROXY_IPS=%s\n' \
+        "$trial" "$trial" "$password" "$gateway" > "$work/trial.env"
+    docker run -d --name "$trial" --pull never --network "$network" --log-driver none \
+        -p 127.0.0.1::80 --env-file "$work/trial.env" "$image" >/dev/null
+    rm -- "$work/trial.env"
+    port=$(docker port "$trial" 80/tcp)
+    port=${port##*:}
+    for ((i=0; i<12; i++)); do
+        if "$smoke" trial "$port" "$sha"; then
+            clean_trial
+            return
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+restart_website() {
+    compose "$1" up -d --no-deps --no-build --pull never --force-recreate website
+}
+
+same_app_settings() {
+    python3 - "$1" "$2" <<'PYENV'
+import re
+import sys
+from pathlib import Path
+
+image = re.compile(rb"^\s*(?:export\s+)?WEBSITE_IMAGE\s*=")
+def settings(name):
+    return [line for line in Path(name).read_bytes().splitlines() if not image.match(line)]
+sys.exit(settings(sys.argv[1]) != settings(sys.argv[2]))
+PYENV
+}
+
+rollback() {
+    local backup=$1 old_image old_id old_revision
+    (cd "$backup" && sha256sum --check --strict --status SHA256SUMS) || return 1
+    cmp -s -- "$compose_file" "$backup/compose.yaml" || return 1
+    same_app_settings "$env_file" "$backup/app.env" || return 1
+    old_image=$(<"$backup/old_image")
+    old_id=$(<"$backup/old_id")
+    old_revision=$(<"$backup/old_revision")
+    [[ "$(docker image inspect -f '{{.Id}}' "$old_image")" == "$old_id" ]] || return 1
+    restore_env "$backup/app.env" || return 1
+    restart_website "$old_image" || return 1
+    wait_website "$old_image" "$old_id" "$old_revision" || return 1
+    rm -f -- "$state/pending" || return 1
+    sync -f "$state" || return 1
+    report "Previous image restored and checked. Receipt ${backup##*/}."
+}
+
+finish_deployment() {
+    local status=$?
+    trap - EXIT HUP INT TERM
+    if ! clean_trial; then
+        report "Trial cleanup requires attention for ${trial}."
+        status=1
+    fi
+    if [[ -n "${backup:-}" && -f "$state/pending" ]]; then
+        report 'Activation did not pass. Restoring the captured image and configuration.'
+        rollback "$backup" || report "Restore could not be verified. Run recover under the same host lock. Receipt ${backup##*/}."
+        status=1
+    fi
+    rm -rf -- "${work:?}"
+    if ((status != 0)); then report "Release stopped during ${stage}."; fi
+    exit "$status"
+}
+
+deploy() {
+    local run=$1 sha=$2 zip_digest staging archive config_id id previous previous_config revision tag current
+    [[ ! -e "$state/pending" ]] || fail 'A previous activation needs recovery.'
+    work=$(mktemp -d "$state/.work.XXXXXXXX")
+    stage='production preflight'
+    trap finish_deployment EXIT
+    trap 'exit 1' HUP INT TERM
+    zip_digest=$(approved_zip_digest "$run" "$sha") || fail 'GitHub release approval or artifact could not be verified.'
+    staging="$state/inbox/$zip_digest"
+    archive="$staging/image.tar.gz"
+    [[ -f "$staging/image.sha256" && -f "$staging/image.id" ]] || fail 'Approved image package is missing.'
+    release_checksum "$archive" "$(<"$staging/image.sha256")" || fail 'Approved image archive changed.'
+    config_id=$(<"$staging/image.id")
+    [[ "$config_id" =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'Invalid image ID.'
+    config_id=${config_id#sha256:}
+    find_services
+    tag="dropshipping-stack:$sha"
+    id=$(website_id "$tag")
+    previous=$(inspect_app '{{.Image}}' "$id")
+    previous_config=$(inspect_app '{{.Config.Image}}' "$id")
+    revision=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$previous")
+    if ! valid_sha "$revision"; then revision=''; fi
+    wait_website "$previous_config" "$previous" "$revision"
+    if [[ "$previous" == "sha256:$config_id" ]]; then
+        report 'The approved image is already active and healthy.'
+        return
+    fi
+
+    stage='configuration backup'
+    receipt="release-$(date -u +%Y%m%dT%H%M%SZ)-$(openssl rand -hex 5)"
+    backup="$state/backups/$receipt"
+    mkdir -- "$backup"
+    prior_tag="dropshipping-stack:rollback-${receipt#release-}"
+    docker image tag "$previous" "$prior_tag"
+    install -m 0600 -- "$env_file" "$backup/app.env"
+    chown --reference="$env_file" "$backup/app.env"
+    install -m 0600 -- "$compose_file" "$backup/compose.yaml"
+    printf '%s\n' "$prior_tag" > "$backup/old_image"
+    printf '%s\n' "$previous" > "$backup/old_id"
+    printf '%s\n' "$revision" > "$backup/old_revision"
+    printf 'sha256:%s\n' "$config_id" > "$backup/new_id"
+    printf '%s\n' "$sha" > "$backup/new_revision"
+    (cd "$backup" && sha256sum -- app.env compose.yaml old_image old_id old_revision new_id new_revision > SHA256SUMS &&
+        sha256sum --check --strict --status SHA256SUMS)
+    report "Configuration backed up and previous image retained. Receipt $receipt."
+
+    stage='image load and private trial'
+    if current=$(docker image inspect -f '{{.Id}}' "$tag"); then
+        [[ "$current" == "sha256:$config_id" ]] || fail 'This SHA tag already points to a different image.'
+    else
+        docker load -i "$archive"
+    fi
+    [[ "$(docker image inspect -f '{{.Id}}' "$tag")" == "sha256:$config_id" ]]
+    test_candidate "$tag" "$sha"
+    report 'Isolated database and private HTTP checks passed.'
+
+    stage='production activation'
+    release_main_head "$sha"
+    cmp -s -- "$compose_file" "$backup/compose.yaml"
+    cmp -s -- "$env_file" "$backup/app.env"
+    printf '%s\n' "$receipt" > "$work/pending"
+    mv -T -- "$work/pending" "$state/pending"
+    sync -f "$state"
+    # WEBSITE_IMAGE is the only changed configuration value.
+    write_active_image "$tag"
+    restart_website "$tag"
+    wait_website "$tag" "sha256:$config_id" "$sha"
+    rm -- "$state/pending"
+    sync -f "$state"
+    report "Release $sha passed production origin and public checks. Receipt $receipt."
+    rm -rf -- "$staging"
+}
+
+main() {
+    local action=${1:-} run sha receipt backup id
+    shift || true
+    exec 3>&1 >/dev/null 2>&1
+    [[ $EUID == 0 ]] || fail 'The Oracle deployment helper requires root.'
+    case "$action" in
+        receive|start|deploy)
+            if [[ $# != 2 || ! "$1" =~ ^[0-9]+$ ]] || ! valid_sha "$2"; then
+                fail 'Expected a GitHub run ID and full commit SHA.'
+            fi
+            run=$1 sha=$2
+            # shellcheck source=deploy/release-auth.sh
+            source "$release_auth"
+            ;;
+        rollback)
+            if [[ $# != 1 ]] || ! valid_receipt "$1"; then fail 'Expected a valid release receipt.'; fi
+            ;;
+        recover) [[ $# == 0 ]] || fail 'Unexpected recovery arguments.' ;;
+        *) fail 'Use receive, start, recover or rollback.' ;;
+    esac
+    install -d -m 0700 -- "$state" "$state/inbox" "$state/backups"
+    if [[ "$action" == start ]]; then
+        approved_zip_digest "$run" "$sha" >/dev/null || fail 'GitHub release approval or artifact could not be verified.'
+        # The transaction continues if the operator's SSH session disconnects.
+        systemd-run --wait --collect --quiet --unit=dropshipping-app-deploy \
+            --property=StandardOutput=journal --property=StandardError=null \
+            --property=RuntimeMaxSec=15min --property=TimeoutStopSec=4min \
+            "$self" deploy "$run" "$sha" || fail 'Activation did not finish successfully. Check the deployment unit journal.'
+        report 'Production activation and checks succeeded. Receipt is in the deployment unit journal.'
+        return
+    fi
+
+    exec 9>"$state/production.lock"
+    flock -n 9 || fail 'Another production operation is running.'
+    case "$action" in
+        receive) receive "$run" "$sha" ;;
+        deploy) deploy "$run" "$sha" ;;
+        recover|rollback)
+            if [[ "$action" == recover ]]; then
+                [[ -f "$state/pending" ]] || fail 'No interrupted activation is recorded.'
+                receipt=$(<"$state/pending")
+                valid_receipt "$receipt" || fail 'Unexpected pending receipt.'
+            else
+                [[ ! -e "$state/pending" ]] || fail 'Run recover for the pending activation first.'
+                receipt=$1
+            fi
+            backup="$state/backups/$receipt"
+            find_services || fail 'Current service configuration could not be verified.'
+            if [[ "$action" == rollback ]]; then
+                id=$(website_id dropshipping-stack:unused)
+                [[ -n "$id" && "$(inspect_app '{{.Image}}' "$id")" == "$(<"$backup/new_id")" ]] ||
+                    fail 'This receipt does not match the current production image.'
+                (cd "$backup" && sha256sum --check --strict --status SHA256SUMS) ||
+                    fail 'The selected receipt did not pass checksum verification.'
+                if ! cmp -s -- "$compose_file" "$backup/compose.yaml" || ! same_app_settings "$env_file" "$backup/app.env"; then
+                    fail 'Current application settings have changed since the selected receipt.'
+                fi
+                printf '%s\n' "$receipt" > "$state/.rollback-pending"
+                mv -T -- "$state/.rollback-pending" "$state/pending"
+                sync -f "$state"
+            fi
+            rollback "$backup" || fail 'Rollback did not pass. Keep the receipt and pending marker for recovery.'
+            ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi

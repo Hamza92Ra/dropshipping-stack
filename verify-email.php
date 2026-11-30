@@ -2,16 +2,18 @@
 @define('APP', true);
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/functions.php';
+header('Referrer-Policy: no-referrer');
+header('Cache-Control: no-store');
 
 $message = '';
 $success = false;
 
-$token = trim($_GET['token'] ?? '');
+$token = is_string($_GET['token'] ?? null) ? trim($_GET['token']) : '';
 
-if (!$token) {
+if (!preg_match('/^[a-f0-9]{64}$/D', $token)) {
     $message = 'Invalid verification link.';
 } else {
-    $stmt = $pdo->prepare("SELECT id, is_verified FROM users WHERE verification_token = ?");
+    $stmt = $pdo->prepare("SELECT id, is_verified FROM users WHERE verification_token = ? AND verification_token_expires > NOW()");
     $stmt->execute([$token]);
     $user = $stmt->fetch();
 
@@ -21,10 +23,10 @@ if (!$token) {
         $message = 'Your email is already verified. You can log in!';
         $success = true;
     } else {
-        $pdo->prepare("UPDATE users SET is_verified = 1, verification_token = NULL WHERE id = ?")
-            ->execute([$user['id']]);
-        $message = 'Email verified! You can now log in.';
-        $success = true;
+        $update = $pdo->prepare("UPDATE users SET is_verified = 1, email_verified = 1, verification_token = NULL, verification_token_expires = NULL WHERE id = ? AND verification_token = ? AND verification_token_expires > NOW()");
+        $update->execute([$user['id'], $token]);
+        $success = $update->rowCount() === 1;
+        $message = $success ? 'Email verified! You can now log in.' : 'Invalid or expired verification link.';
     }
 }
 

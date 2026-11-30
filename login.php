@@ -6,24 +6,30 @@ require_once __DIR__ . '/functions.php';
 $error = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $email    = trim($_POST['email'] ?? '');
-    $password = $_POST['password'] ?? '';
-
-    $stmt = $pdo->prepare("SELECT * FROM users WHERE email = ?");
-    $stmt->execute([$email]);
-    $user = $stmt->fetch();
-
-    if ($user && password_verify($password, $user['password'])) {
-        if (!$user['is_verified']) {
-            $error = 'Please verify your email before logging in. Check your inbox.';
-        } else {
-            $_SESSION['user_id']  = $user['id'];
-            $_SESSION['username'] = $user['username'];
-            header('Location: /index.php');
-            exit;
-        }
+    if (!csrf_verify()) {
+        $error = 'Security check failed. Please refresh and try again.';
+    } elseif (!rate_limit('login:' . request_client_ip(), 10, 900)) {
+        $error = 'Too many attempts. Please try again later.';
     } else {
-        $error = 'Invalid email or password.';
+        $email    = trim(post_string('email'));
+        $password = post_string('password');
+        if (str_contains($password, "\0") || strlen($password) > 72) $password = '';
+
+        $stmt = $pdo->prepare("SELECT * FROM users WHERE email = ?");
+        $stmt->execute([$email]);
+        $user = $stmt->fetch();
+
+        if ($user && password_verify($password, $user['password'])) {
+            if (!$user['is_verified'] || !$user['email_verified']) {
+                $error = 'Please verify your email before logging in. Check your inbox.';
+            } else {
+                login_session((int)$user['id'], $user['username'], false, $user['password']);
+                header('Location: /index.php');
+                exit;
+            }
+        } else {
+            $error = 'Invalid email or password.';
+        }
     }
 }
 
@@ -52,9 +58,9 @@ include __DIR__ . '/header.php';
                 <?= icon('info', '', 16) ?>
                 <div>
                     <?= e($error) ?>
-                    <?php if (str_contains($error, 'verify your email')): ?>
+                    <?php if (strpos($error, 'verify your email') !== false): ?>
                         <br>
-                        <a href="/resend-verification.php?email=<?= urlencode($_POST['email'] ?? '') ?>" style="color:var(--accent);font-weight:700;text-decoration:underline;margin-top:4px;display:inline-block">
+                        <a href="/resend-verification.php" style="color:var(--accent);font-weight:700;text-decoration:underline;margin-top:4px;display:inline-block">
                             Resend verification email →
                         </a>
                     <?php endif; ?>
@@ -68,7 +74,7 @@ include __DIR__ . '/header.php';
             <!-- Email -->
             <div class="form-group">
                 <label for="email">Email address</label>
-                <input type="email" id="email" name="email" value="<?= e($_POST['email'] ?? '') ?>" placeholder="name@company.com" autocomplete="email" required>
+                <input type="email" id="email" name="email" value="<?= e(post_string('email')) ?>" placeholder="name@company.com" autocomplete="email" required>
             </div>
 
             <!-- Password -->

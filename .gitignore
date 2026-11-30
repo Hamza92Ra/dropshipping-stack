@@ -1,7 +1,6 @@
 config.php
 
 admin/set-admin-password.php
-forgot-password.php
 db-config.php
 dropshipping_stack.sql
 
@@ -27,6 +26,8 @@ phpForApache.ini
 # Any DB dumps you export locally — could contain real user emails/passwords
 *.sql
 !schema.sql
+!tests/fixtures/catalog.sql
+!database/migrations/*.sql
 
 # If you ever add file uploads (product images, avatars, etc.)
 uploads/
@@ -35,3 +36,5 @@ assets/uploads/
 # Query cache directory
 cache/
 /cache/
+
+/FINAL_DEPLOYMENT_REPORT.md

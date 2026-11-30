@@ -5,31 +5,34 @@ require_once __DIR__ . '/../../functions.php';
 require_admin();
 
 // Approve / delete actions
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && csrf_verify()) {
-    $id = (int)($_POST['id'] ?? 0);
-    if (($_POST['action'] ?? '') === 'approve') {
-        $pdo->prepare("UPDATE reviews SET approved=1 WHERE id=?")->execute([$id]);
-        // Update rating on tool
-        $pdo->prepare("UPDATE tools t SET
-            rating = (SELECT AVG(r.rating) FROM reviews r WHERE r.tool_id=t.id AND r.approved=1),
-            review_count = (SELECT COUNT(*) FROM reviews r WHERE r.tool_id=t.id AND r.approved=1)
-            WHERE t.id = (SELECT tool_id FROM reviews WHERE id=?)")->execute([$id]);
-        cache_clear();
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (!csrf_verify()) {
+        http_response_code(403);
+        exit('Security check failed.');
     }
-} elseif (($_POST['action'] ?? '') === 'delete') {
+    $id = (int)($_POST['id'] ?? 0);
+    $action = $_POST['action'] ?? '';
+    if ($id <= 0 || !in_array($action, ['approve', 'delete'], true)) {
+        http_response_code(400);
+        exit('Invalid review action.');
+    }
     $stmt = $pdo->prepare("SELECT tool_id FROM reviews WHERE id=?");
     $stmt->execute([$id]);
     $toolId = $stmt->fetchColumn();
-
-    $pdo->prepare("DELETE FROM reviews WHERE id=?")->execute([$id]);
-
     if ($toolId) {
+        $pdo->beginTransaction();
+        if ($action === 'approve') {
+            $pdo->prepare("UPDATE reviews SET approved=1 WHERE id=?")->execute([$id]);
+        } else {
+            $pdo->prepare("DELETE FROM reviews WHERE id=?")->execute([$id]);
+        }
         $pdo->prepare("UPDATE tools SET
             rating = COALESCE((SELECT AVG(rating) FROM reviews WHERE tool_id=? AND approved=1), 0),
             review_count = (SELECT COUNT(*) FROM reviews WHERE tool_id=? AND approved=1)
             WHERE id=?")->execute([$toolId, $toolId, $toolId]);
+        $pdo->commit();
+        cache_clear();
     }
-    cache_clear();
 }
 
 $reviews = $pdo->query("
@@ -131,5 +134,4 @@ include __DIR__ . '/../partials/head.php';
     }
 </script>
 
-<?php include __DIR__ . '/../partials/foot.php'; ?>
 <?php include __DIR__ . '/../partials/foot.php'; ?>

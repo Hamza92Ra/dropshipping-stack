@@ -1,37 +1,32 @@
 <?php
-if (session_status() === PHP_SESSION_NONE) {
-    session_start();
-}
+require_once __DIR__ . '/security.php';
 
-@define('GROQ_API_KEY', 'your-groq-api-key-here');
 @define('APP', true);
 // ── Database ──────────────────────────────
-@define('DB_HOST', 'localhost');
-@define('DB_USER', 'your-db-username');
-@define('DB_NAME', 'dropshipping_stack');
-@define('DB_PASS', 'your-db-password');
+define('DB_HOST', getenv('DB_HOST') ?: 'localhost');
+define('DB_USER', getenv('DB_USER') ?: '');
+define('DB_NAME', getenv('DB_NAME') ?: 'dropshipping_stack');
+define('DB_PASS', getenv('DB_PASSWORD') ?: '');
 @define('DB_CHARSET', 'utf8mb4');
 
 // ── Site Settings ─────────────────────────
 @define('SITE_NAME', 'DropshippingStack');
 @define('SITE_TAGLINE', 'Every tool you need to start and scale your dropshipping store');
-@define('SITE_URL', 'https://hdropshipping.com');
+define('SITE_URL', getenv('SITE_URL') ?: 'https://hdropshipping.com');
 @define('SITE_EMAIL', 'contact@hdropshipping.com');
 // ── Mail Settings ─────────────────────────
-@define('MAIL_HOST',     'smtp.gmail.com');
-@define('MAIL_PORT',     587);
-@define('MAIL_USERNAME', 'your-email@gmail.com');
-@define('MAIL_PASSWORD', 'your-gmail-app-password');
-@define('MAIL_FROM',     'your-email@gmail.com');
-@define('MAIL_NAME',     SITE_NAME);
-
-
-// ── Security ──────────────────────────────
-@define('SECRET_KEY', 'generate-a-random-secret-key-here');
+define('MAIL_HOST', getenv('SMTP_HOST') ?: '');
+define('MAIL_PORT', (int)(getenv('SMTP_PORT') ?: 587));
+define('MAIL_USERNAME', getenv('SMTP_USERNAME') ?: '');
+define('MAIL_PASSWORD', getenv('SMTP_PASSWORD') ?: '');
+define('MAIL_FROM', getenv('SMTP_FROM') ?: '');
+define('MAIL_NAME', getenv('SMTP_FROM_NAME') ?: SITE_NAME);
 
 // ── Database Connection ───────────────────
 try {
-    $dsn = "mysql:host=" . DB_HOST . ";dbname=" . DB_NAME . ";charset=" . DB_CHARSET;
+    $socket = getenv('DB_SOCKET');
+    $connection = $socket ? 'unix_socket=' . $socket : 'host=' . DB_HOST;
+    $dsn = "mysql:" . $connection . ";dbname=" . DB_NAME . ";charset=" . DB_CHARSET;
     $options = [
         PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
@@ -40,11 +35,12 @@ try {
     $pdo = new PDO($dsn, DB_USER, DB_PASS, $options);
 } catch (PDOException $e) {
     // Never show real error to users in production
-    error_log("DB Error: " . $e->getMessage());
+    error_log("Database connection failed.");
+    http_response_code(503);
     die("Service temporarily unavailable. Please try again later.");
 }
 
-// ── Session ───────────────────────────────
+validate_auth_session($pdo);
 
 // ── Helper Functions ─────────────────────
 
@@ -72,8 +68,7 @@ function csrf_token(): string
  */
 function csrf_verify(): bool
 {
-    return isset($_POST['csrf_token']) &&
-        hash_equals($_SESSION['csrf_token'] ?? '', $_POST['csrf_token']);
+    return csrf_valid($_POST['csrf_token'] ?? null);
 }
 
 /**

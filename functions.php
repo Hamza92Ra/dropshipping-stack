@@ -160,7 +160,7 @@ require_once __DIR__ . '/partials/icons.php';
 if (!function_exists('cache_remember')) {
     function cache_remember(string $key, int $ttl, callable $callback)
     {
-        $cacheDir = __DIR__ . '/cache';
+        $cacheDir = (getenv('APP_CACHE_DIR') ?: __DIR__ . '/cache');
         $safeKey = preg_replace('/[^a-zA-Z0-9_-]/', '_', $key);
         $cacheFile = $cacheDir . '/' . $safeKey . '.cache';
 
@@ -271,7 +271,7 @@ if (!function_exists('tool_logo_srcset')) {
 if (!function_exists('cache_clear')) {
     function cache_clear(): void
     {
-        $cacheDir = __DIR__ . '/cache';
+        $cacheDir = (getenv('APP_CACHE_DIR') ?: __DIR__ . '/cache');
         if (is_dir($cacheDir)) {
             $files = glob($cacheDir . '/*.cache');
             if ($files) {
@@ -312,3 +312,17 @@ if (!function_exists('asset')) {
 }
 
 
+
+/** Accept external web links only, including when rendering old database rows. */
+function external_web_url(mixed $value): ?string
+{
+    if (!is_string($value)) return null;
+    $url = trim($value);
+    if ($url === '' || !filter_var($url, FILTER_VALIDATE_URL)) return null;
+    $parts = parse_url($url);
+    if (!$parts || !in_array(strtolower($parts['scheme'] ?? ''), ['http', 'https'], true)
+        || empty($parts['host']) || isset($parts['user']) || isset($parts['pass'])) {
+        return null;
+    }
+    return $url;
+}

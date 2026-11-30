@@ -9,17 +9,19 @@ $error = '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!csrf_verify()) {
         $error = 'Security check failed.';
+    } elseif (!rate_limit('admin-login:' . request_client_ip(), 10, 900)) {
+        $error = 'Too many attempts. Please try again later.';
     } else {
-        $username = trim($_POST['username'] ?? '');
-        $password = $_POST['password'] ?? '';
+        $username = trim(post_string('username'));
+        $password = post_string('password');
+        if (str_contains($password, "\0") || strlen($password) > 72) $password = '';
 
         $stmt = $pdo->prepare("SELECT * FROM admins WHERE username = ?");
         $stmt->execute([$username]);
         $admin = $stmt->fetch();
 
         if ($admin && password_verify($password, $admin['password'])) {
-            $_SESSION['admin_id'] = $admin['id'];
-            $_SESSION['admin_username'] = $admin['username'];
+            login_session((int)$admin['id'], $admin['username'], true, $admin['password']);
             redirect('/admin/index.php');
         } else {
             $error = 'Invalid username or password.';

@@ -2,34 +2,47 @@
 @define('APP', true);
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/functions.php';
+header('Referrer-Policy: no-referrer');
+header('Cache-Control: no-store');
 $error   = '';
 $success = '';
 
 $token = $_GET['token'] ?? $_POST['token'] ?? '';
+if (!is_string($token) || !preg_match('/^[a-f0-9]{64}$/', $token)) {
+    http_response_code(400);
+    exit('This reset link is invalid or has expired. Please request a new one.');
+}
 
 // Validate token
 $stmt = $pdo->prepare("SELECT id FROM users WHERE reset_token = ? AND reset_token_expires > NOW()");
-$stmt->execute([$token]);
+$storedToken = hash('sha256', $token);
+$stmt->execute([$storedToken]);
 $user = $stmt->fetch();
 
 if (!$user) {
+    http_response_code(400);
     die("This reset link is invalid or has expired. Please request a new one.");
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $password = $_POST['password'];
-    $confirm  = $_POST['confirm'];
+    $password = post_string('password');
+    $confirm  = post_string('confirm');
 
-    if ($password !== $confirm) {
+    if (!csrf_verify()) {
+        $error = 'Security check failed. Please refresh and try again.';
+    } elseif ($password !== $confirm) {
         $error = "Passwords don't match.";
-    } elseif (strlen($password) < 8) {
-        $error = "Minimum 8 characters.";
+    } elseif ($policyError = password_policy_error($password)) {
+        $error = $policyError;
     } else {
         $hash = password_hash($password, PASSWORD_DEFAULT);
-        $pdo->prepare("UPDATE users SET password = ?, reset_token = NULL, reset_token_expires = NULL WHERE id = ?")
-            ->execute([$hash, $user['id']]);
-        header("Location: /login.php?reset=1");
-        exit;
+        $update = $pdo->prepare("UPDATE users SET password = ?, reset_token = NULL, reset_token_expires = NULL WHERE id = ? AND reset_token = ? AND reset_token_expires > NOW()");
+        $update->execute([$hash, $user['id'], $storedToken]);
+        if ($update->rowCount() === 1) {
+            header('Location: /login.php?reset=1');
+            exit;
+        }
+        $error = 'This reset link is invalid or has expired.';
     }
 }
 // Show the reset form with hidden token field

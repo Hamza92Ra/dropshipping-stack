@@ -1,44 +1,79 @@
-name: Deploy to AwardSpace
+name: Oracle CI and release approval
 
 on:
+  pull_request:
+    branches: [main]
   push:
-    branches:
-      - main
+    branches: [main]
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && 'oracle-release-approval' || format('oracle-ci-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 jobs:
-  web-deploy:
-    name: Deploy
-    runs-on: ubuntu-latest
+  test-and-build:
+    if: github.event_name != 'workflow_dispatch' || (github.ref == 'refs/heads/main' && github.run_attempt == 1)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
-      - name: Checkout repository code
-        uses: actions/checkout@v4
-
-      - name: List FTP root (shows folder names in the log)
-        env:
-          FTP_SERVER: ${{ secrets.FTP_SERVER }}
-          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
-          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
-        run: curl -s --list-only --user "$FTP_USERNAME:$FTP_PASSWORD" "ftp://$FTP_SERVER/"
-
-      - name: Sync files over FTP
-        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          server: ${{ secrets.FTP_SERVER }}
-          username: ${{ secrets.FTP_USERNAME }}
-          password: ${{ secrets.FTP_PASSWORD }}
-          protocol: ftp
-          port: 21
-          timeout: 120000
-          server-dir: /hdropshipping.com/
-          exclude: |
-            **/.git*
-            **/.git*/**
-            **/.env*
-            **/config.php
-            **/config.json
-            **/uploads/**
-            **/node_modules/**
-            **/test-groq.php
-            **/tempCodeRunnerFile.php
-            **/fix-icons.php
-            **/download-logos.php
+          persist-credentials: false
+      - name: Install PHP and MariaDB test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends php-cli php-mysql php-mbstring php-curl mariadb-client
+      - name: Run PHP lint and integration tests
+        run: |
+          git ls-files -z '*.php' | xargs -0 -r -n 1 php -l
+          bash -n deploy/oracle-release
+          for script in deploy/*.sh tests/*.sh; do bash -n "$script"; done
+          tests/ci-php.sh
+          tests/approval-gate.sh
+      - name: Build and test the commit image
+        run: |
+          context=$(mktemp -d)
+          trap 'rm -rf -- "$context"' EXIT
+          git archive "$GITHUB_SHA" | tar -x -C "$context"
+          image="dropshipping-stack:$GITHUB_SHA"
+          docker build --platform linux/amd64 --build-arg "RELEASE_SHA=$GITHUB_SHA" --tag "$image" "$context"
+          tests/ci-image.sh "$image" "$GITHUB_SHA"
+      - name: Package the tested image
+        if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          umask 077
+          out="$RUNNER_TEMP/oracle-release"
+          mkdir "$out"
+          image="dropshipping-stack:$GITHUB_SHA"
+          docker image inspect --format '{{.Id}}' "$image" > "$out/image.id"
+          docker save "$image" | gzip -1 > "$out/image.tar.gz"
+      - name: Upload commit image
+        if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ github.event_name == 'pull_request' && 'ci-preview' || 'dropshipping-stack' }}-${{ github.sha }}
+          path: ${{ runner.temp }}/oracle-release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: ${{ github.event_name == 'pull_request' && 3 || 14 }}
+
+  approve:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    needs: test-and-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    environment: Production
+    steps:
+      - name: Record approval for operator handoff
+        run: |
+          printf 'Approved package for commit `%s` from run `%s`. The operator verifies the approval and transfers the package over the existing Oracle SSH path.\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"

@@ -19,18 +19,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!csrf_verify()) {
         $flash = '<div class="profile-alert profile-alert-error">' . icon('alert-circle', '', 16) . ' Security check failed. Please try again.</div>';
     } else {
-        $name    = trim($_POST['tool_name'] ?? '');
-        $url     = trim($_POST['website_url'] ?? '');
-        $desc    = trim($_POST['description'] ?? '');
-        $email   = trim($_POST['contact_email'] ?? '');
-        $plan    = in_array($_POST['plan'] ?? '', ['free','featured']) ? $_POST['plan'] : 'free';
+        $name    = trim(post_string('tool_name'));
+        $url     = trim(post_string('website_url'));
+        $desc    = trim(post_string('description'));
+        $email   = trim(post_string('contact_email'));
+        $plan    = in_array(post_string('plan'), ['free', 'featured'], true) ? post_string('plan') : 'free';
 
-        if ($name && $url && filter_var($url, FILTER_VALIDATE_URL)) {
+        if ($name && external_web_url($url) !== null && filter_var($email, FILTER_VALIDATE_EMAIL)) {
             $ins = $pdo->prepare("INSERT INTO submissions (tool_name, website_url, description, contact_email, plan) VALUES (?,?,?,?,?)");
             $ins->execute([$name, $url, $desc, $email, $plan]);
             $flash = '<div class="profile-alert profile-alert-success">' . icon('check-circle', '', 16) . ' Thanks! Your submission has been received. We\'ll review it within 48 hours.</div>';
         } else {
-            $flash = '<div class="profile-alert profile-alert-error">' . icon('alert-circle', '', 16) . ' Please provide a valid tool name and website URL.</div>';
+            $flash = '<div class="profile-alert profile-alert-error">' . icon('alert-circle', '', 16) . ' Please provide a tool name, an HTTP or HTTPS website URL, and a valid contact email.</div>';
         }
     }
 }

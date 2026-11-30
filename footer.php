@@ -15,13 +15,13 @@ require_once __DIR__ . '/functions.php';
                         <span style="color:var(--accent);display:inline-flex"><?= icon('sparkles', '', 16) ?></span>
                         <span>Free Dropshipping Kit</span>
                     </div>
-                    <h3 class="newsletter-title">Get the Dropshipping Starter Kit</h3>
+                    <h3 class="newsletter-title">Get DropshippingStack updates</h3>
                     <p class="newsletter-sub">
-                        Join 2,000+ dropshippers receiving weekly vetted tool breakdowns, margin benchmarks, and private software discounts.
+                        Subscribe for software and dropshipping updates.
                     </p>
                     <p class="newsletter-trust">
                         <?= icon('check', '', 13) ?>
-                        <span>One-click unsubscribe anytime. Zero spam.</span>
+                        <span>Updates from DropshippingStack.</span>
                     </p>
                 </div>
 
@@ -36,9 +36,9 @@ require_once __DIR__ . '/functions.php';
                                    placeholder="Enter your email address..."
                                    required
                                    autocomplete="email"
-                                   aria-label="Email address for starter kit">
+                                   aria-label="Email address for updates">
                             <button type="submit" class="newsletter-btn" id="newsletterSubmitBtn">
-                                <span class="btn-text">Get Free Access</span>
+                                <span class="btn-text">Subscribe</span>
                                 <?= icon('arrow-right', '', 15) ?>
                             </button>
                         </div>
@@ -245,6 +245,7 @@ require_once __DIR__ . '/functions.php';
         try {
             const formData = new FormData();
             formData.append('email', email);
+            formData.append('csrf_token', document.querySelector('meta[name="csrf-token"]')?.content || '');
 
             const res = await fetch('/api/newsletter.php', {
                 method: 'POST',
@@ -260,7 +261,7 @@ require_once __DIR__ . '/functions.php';
                         <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-check-circle"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
                         <div>
                             <strong>You're on the list!</strong>
-                            <p>We've sent the complete Starter Kit to <em>${escapeHtml(email)}</em>.</p>
+                            <p><em>${escapeHtml(email)}</em> is subscribed to updates.</p>
                         </div>
                     </div>
                 `;

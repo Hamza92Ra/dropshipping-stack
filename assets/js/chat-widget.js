@@ -375,7 +375,7 @@
       const res = await fetch(API_URL, {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': document.querySelector('meta[name="csrf-token"]')?.content || '' },
         body: JSON.stringify({ message: text, history: history.slice(-10) })
       });
       const data = await res.json();
