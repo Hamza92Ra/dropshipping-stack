@@ -2,27 +2,28 @@
 set -euo pipefail
 umask 077
 tmp=$(mktemp -d)
-db_pid=''
+db="dstack-php-$(openssl rand -hex 5)"
 # shellcheck disable=SC2329 # Called by the EXIT trap.
 cleanup() {
-    if [[ -n "$db_pid" ]]; then
-        kill "$db_pid" 2>/dev/null || true
-        wait "$db_pid" 2>/dev/null || true
-    fi
+    docker rm -fv "$db" >/dev/null 2>&1 || true
     rm -rf -- "$tmp"
 }
 trap cleanup EXIT
-mariadb-install-db --no-defaults --datadir="$tmp/data" --auth-root-authentication-method=normal --skip-test-db \
-    >"$tmp/install.log" 2>&1 || { echo 'Disposable MariaDB setup failed.'; exit 1; }
-mariadbd --no-defaults --datadir="$tmp/data" --skip-networking --socket="$tmp/db.sock" \
-    --pid-file="$tmp/db.pid" --log-error="$tmp/db.log" --event-scheduler=OFF &
-db_pid=$!
-for ((i=0; i<30; i++)); do
-    if mariadb-admin --no-defaults --socket="$tmp/db.sock" -u root ping >/dev/null 2>&1; then
-        TEST_DB_SOCKET="$tmp/db.sock" TEST_SCHEMA_SQL="$PWD/tests/fixtures/schema.sql" python3 tests/integration.py
+
+# MariaDB runs with its own UID. The outer temporary directory restricts host access.
+install -d -m 0777 "$tmp/socket"
+docker run -d --name "$db" --network none --log-driver none \
+    --env MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1 \
+    --mount "type=bind,src=$tmp/socket,dst=/probe" \
+    mariadb:11.4 --socket=/probe/db.sock --skip-networking --event-scheduler=OFF >/dev/null
+
+for ((i=0; i<60; i++)); do
+    if docker exec "$db" sh -c 'test "$(cat /proc/1/comm)" = mariadbd' >/dev/null 2>&1 &&
+        mariadb-admin --no-defaults --socket="$tmp/socket/db.sock" -u root ping >/dev/null 2>&1; then
+        TEST_DB_SOCKET="$tmp/socket/db.sock" TEST_SCHEMA_SQL="$PWD/tests/fixtures/schema.sql" python3 tests/integration.py
         exit
     fi
     sleep 1
 done
-echo 'Disposable MariaDB did not start.'
+echo 'Disposable MariaDB 11.4 did not start.'
 exit 1

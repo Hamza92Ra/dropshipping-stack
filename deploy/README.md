@@ -31,7 +31,7 @@ The release helper compares the resolved website environment with the running co
 
 ## Routine updates
 
-1. Start from reviewed `main` and work in a feature branch.
+1. Start from reviewed `main` and work in a feature branch. Local integration tests use Docker, PHP CLI with MySQL, mbstring and curl extensions, the MariaDB client, Python 3 and OpenSSL.
 
    ```bash
    git switch main
@@ -40,7 +40,7 @@ The release helper compares the resolved website environment with the running co
    tests/ci-php.sh
    ```
 
-2. Commit the changes and open a PR. CI runs PHP lint, isolated PHP/MariaDB integration tests, a Linux amd64 Docker build, and HTTP smoke checks against the built image. CI runs again on merges to `main`. The image tag and OCI revision use the full Git commit SHA. CI builds from a clean Git archive, and the Docker context limits which files enter the image.
+2. Commit the changes and open a PR. CI runs PHP lint, isolated PHP integration tests against MariaDB 11.4, a Linux amd64 Docker build, and HTTP smoke checks against the built image. CI runs again on merges to `main`. The image tag and OCI revision use the full Git commit SHA. CI builds from a clean Git archive, and the Docker context limits which files enter the image.
 3. Dispatch from the reviewed `main` commit using the GitHub CLI. The list command reports the run ID and commit SHA.
 
    ```bash
