@@ -8,27 +8,25 @@ $error = '';
 $success = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $username = trim($_POST['username'] ?? '');
-    $email    = trim($_POST['email'] ?? '');
-    $password = $_POST['password'] ?? '';
+    $username = trim(post_string('username'));
+    $email    = trim(post_string('email'));
+    $password = post_string('password');
     $agree    = isset($_POST['agree_terms']);
 
-    if (!$username || !$email || !$password) {
+    if (!csrf_verify()) {
+        $error = 'Security check failed. Please refresh and try again.';
+    } elseif (!rate_limit('register:' . request_client_ip(), 5, 3600)) {
+        $error = 'Too many attempts. Please try again later.';
+    } elseif (!$username || !$email || !$password) {
         $error = 'All fields are required.';
     } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
         $error = 'Invalid email address.';
+    } elseif (strlen($username) > 50 || strlen($email) > 191) {
+        $error = 'Username or email is too long.';
     } elseif (!$agree) {
         $error = 'You must agree to the Terms & Privacy Policy to create an account.';
-    } elseif (strlen($password) < 8) {
-        $error = 'Password must be at least 8 characters.';
-    } elseif (!preg_match('/[A-Z]/', $password)) {
-        $error = 'Password must contain at least one uppercase letter.';
-    } elseif (!preg_match('/[a-z]/', $password)) {
-        $error = 'Password must contain at least one lowercase letter.';
-    } elseif (!preg_match('/[0-9]/', $password)) {
-        $error = 'Password must contain at least one number.';
-    } elseif (!preg_match('/[\W_]/', $password)) {
-        $error = 'Password must contain at least one special character (!@#$%...).';
+    } elseif ($policyError = password_policy_error($password)) {
+        $error = $policyError;
     } else {
         $check = $pdo->prepare("SELECT id FROM users WHERE email = ? OR username = ?");
         $check->execute([$email, $username]);
@@ -38,26 +36,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $hash  = password_hash($password, PASSWORD_DEFAULT);
             $token = bin2hex(random_bytes(32));
 
-            $pdo->prepare("INSERT INTO users (username, email, password, verification_token, is_verified, email_verified) VALUES (?, ?, ?, ?, 1, 1)")
+            $pdo->prepare("INSERT INTO users (username, email, password, verification_token, verification_token_expires, is_verified, email_verified) VALUES (?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 24 HOUR), 0, 0)")
                 ->execute([$username, $email, $hash, $token]);
-
-            $new_user_id = (int)$pdo->lastInsertId();
-
-            // Try sending verification email in background/safe mode
-            try {
-                @sendVerificationEmail($email, $token);
-            } catch (\Throwable $e) {}
-
-            // Immediate login onboarding
-            $_SESSION['user_id']         = $new_user_id;
-            $_SESSION['username']        = $username;
             $_SESSION['just_registered'] = true;
-
-            // Set seen_intro cookie
-            setcookie('seen_intro', '1', time() + 60 * 60 * 24 * 365, '/');
-
-            header('Location: /index.php');
-            exit;
+            $success = sendVerificationEmail($email, $token)
+                ? 'Check your inbox for a verification link before signing in.'
+                : 'Account created, but we could not send the email. Please use the resend link below.';
         }
     }
 }
@@ -92,8 +76,9 @@ include __DIR__ . '/header.php';
             <div style="background:var(--positive-bg);border:1px solid var(--positive-border);color:var(--positive-text);padding:14px 18px;border-radius:var(--radius);margin-bottom:20px;font-size:13.5px;display:flex;align-items:flex-start;gap:10px">
                 <?= icon('check-circle', '', 18) ?>
                 <div>
-                    <strong style="display:block;margin-bottom:2px">Verification Email Sent</strong>
+                    <strong style="display:block;margin-bottom:2px">Account created</strong>
                     <?= e($success) ?>
+                    <a href="/resend-verification.php" style="display:block;margin-top:8px">Resend verification email</a>
                 </div>
             </div>
         <?php else: ?>
@@ -102,12 +87,12 @@ include __DIR__ . '/header.php';
 
                 <div class="form-group">
                     <label for="username">Username</label>
-                    <input type="text" id="username" name="username" value="<?= e($_POST['username'] ?? '') ?>" placeholder="dropseller" required>
+                    <input type="text" id="username" name="username" value="<?= e(post_string('username')) ?>" placeholder="dropseller" required>
                 </div>
 
                 <div class="form-group">
                     <label for="email">Email address</label>
-                    <input type="email" id="email" name="email" value="<?= e($_POST['email'] ?? '') ?>" placeholder="you@domain.com" autocomplete="email" required>
+                    <input type="email" id="email" name="email" value="<?= e(post_string('email')) ?>" placeholder="you@domain.com" autocomplete="email" required>
                 </div>
 
                 <div class="form-group">

@@ -1,43 +1,42 @@
 <?php
-// ============================================================
-// price_alerts.php — AJAX endpoint to turn price alerts on/off
-// Called from the checkbox in dashboard.php
-// ============================================================
-
-session_start();
+require_once __DIR__ . '/config.php';
 header('Content-Type: application/json');
-require_once __DIR__ . '/config.php'; // must provide $conn (mysqli)
-
-if (!isset($_SESSION['user_id'])) {
+if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+    header('Allow: POST');
+    http_response_code(405);
+    echo json_encode(['success' => false, 'error' => 'method_not_allowed']);
+    exit;
+}
+if (empty($_SESSION['user_id'])) {
     http_response_code(401);
     echo json_encode(['success' => false, 'error' => 'Please log in.']);
     exit;
 }
-
-$user_id = (int) $_SESSION['user_id'];
 $data = json_decode(file_get_contents('php://input'), true);
-$tool_id = isset($data['tool_id']) ? (int) $data['tool_id'] : 0;
-$enable = !empty($data['enable']);
-
-if ($tool_id <= 0) {
-    http_response_code(400);
-    echo json_encode(['success' => false, 'error' => 'Invalid tool.']);
+if (!is_array($data) || !csrf_valid($data['csrf_token'] ?? null)) {
+    http_response_code(403);
+    echo json_encode(['success' => false, 'error' => 'invalid_csrf']);
     exit;
 }
-
-if ($enable) {
-    // Insert or reactivate
-    $stmt = $conn->prepare("
-        INSERT INTO price_alerts (user_id, tool_id, is_active)
-        VALUES (?, ?, 1)
-        ON DUPLICATE KEY UPDATE is_active = 1
-    ");
-    $stmt->bind_param("ii", $user_id, $tool_id);
-    $stmt->execute();
-} else {
-    $stmt = $conn->prepare("UPDATE price_alerts SET is_active = 0 WHERE user_id = ? AND tool_id = ?");
-    $stmt->bind_param("ii", $user_id, $tool_id);
-    $stmt->execute();
+$toolId = filter_var($data['tool_id'] ?? null, FILTER_VALIDATE_INT);
+$enable = $data['enable'] ?? null;
+if (!$toolId || $toolId <= 0 || !is_bool($enable)) {
+    http_response_code(400);
+    echo json_encode(['success' => false, 'error' => 'invalid_parameters']);
+    exit;
 }
-
+$tool = $pdo->prepare('SELECT id FROM tools WHERE id = ? AND is_active = 1');
+$tool->execute([$toolId]);
+if (!$tool->fetch()) {
+    http_response_code(404);
+    echo json_encode(['success' => false, 'error' => 'Tool not found.']);
+    exit;
+}
+if ($enable) {
+    $pdo->prepare('INSERT INTO price_alerts (user_id, tool_id, is_active) VALUES (?, ?, 1) ON DUPLICATE KEY UPDATE is_active = 1')
+        ->execute([(int)$_SESSION['user_id'], $toolId]);
+} else {
+    $pdo->prepare('UPDATE price_alerts SET is_active = 0 WHERE user_id = ? AND tool_id = ?')
+        ->execute([(int)$_SESSION['user_id'], $toolId]);
+}
 echo json_encode(['success' => true, 'enabled' => $enable]);

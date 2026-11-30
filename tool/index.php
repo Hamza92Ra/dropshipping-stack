@@ -41,7 +41,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_review'])) {
             $flash = '<div class="alert-error" style="padding:12px 16px;border-radius:12px;background:var(--negative-bg);color:var(--negative-text);margin-bottom:16px">You must be logged in to leave a review. <a href="/login.php" style="text-decoration:underline">Sign in here</a>.</div>';
         } else {
             $rating = (int)($_POST['rating'] ?? 0);
-            $comment = trim($_POST['comment'] ?? '');
+            $comment = trim(post_string('comment'));
 
             if ($rating >= 1 && $rating <= 5 && $comment) {
                 // Check if user already reviewed
@@ -51,18 +51,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_review'])) {
                 if ($already->fetch()) {
                     $flash = '<div class="alert-error" style="padding:12px 16px;border-radius:12px;background:var(--negative-bg);color:var(--negative-text);margin-bottom:16px">You have already submitted a review for this software.</div>';
                 } else {
-                    $ins = $pdo->prepare("INSERT INTO reviews (tool_id, user_id, rating, comment, approved) VALUES (?,?,?,?,1)");
-                    $ins->execute([$t['id'], $_SESSION['user_id'], $rating, $comment]);
-
-                    // Update tool aggregated review counts and average rating
-                    $pdo->prepare("
-                        UPDATE tools
-                        SET review_count = (SELECT COUNT(*) FROM reviews WHERE tool_id = ? AND approved = 1),
-                            rating = (SELECT COALESCE(AVG(rating),0) FROM reviews WHERE tool_id = ? AND approved = 1)
-                        WHERE id = ?
-                    ")->execute([$t['id'], $t['id'], $t['id']]);
-
-                    $flash = '<div class="alert-success" style="padding:12px 16px;border-radius:12px;background:var(--positive-bg);color:var(--positive-text);margin-bottom:16px">Your review has been published. Thank you!</div>';
+                    $reviewer = $pdo->prepare('SELECT username, email FROM users WHERE id = ?');
+                    $reviewer->execute([(int)$_SESSION['user_id']]);
+                    $reviewer = $reviewer->fetch();
+                    $ins = $pdo->prepare("INSERT INTO reviews (tool_id, user_id, user_name, user_email, rating, comment, approved) VALUES (?,?,?,?,?,?,0)");
+                    $ins->execute([$t['id'], $_SESSION['user_id'], $reviewer['username'], $reviewer['email'], $rating, $comment]);
+                    $flash = '<div class="alert-success" style="padding:12px 16px;border-radius:12px;background:var(--positive-bg);color:var(--positive-text);margin-bottom:16px">Your review is pending moderation. Thank you!</div>';
 
                     // Re-fetch reviews and tool
                     $reviews = $pdo->prepare("SELECT r.*, u.username FROM reviews r LEFT JOIN users u ON u.id = r.user_id WHERE r.tool_id = ? AND r.approved = 1 ORDER BY r.created_at DESC");
@@ -82,7 +76,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_review'])) {
 $pros = json_decode($t['pros'] ?? '[]', true) ?: [];
 $cons = json_decode($t['cons'] ?? '[]', true) ?: [];
 $round_rating = (int)round((float)$t['rating']);
-$domain = !empty($t['website_url']) ? parse_url($t['website_url'], PHP_URL_HOST) : '';
+$websiteUrl = external_web_url($t['website_url']);
+$domain = $websiteUrl !== null ? parse_url($websiteUrl, PHP_URL_HOST) : '';
 
 $canonical_url   = 'https://hdropshipping.com/tool/' . $t['slug'];
 $page_title      = $t['name'] . ' In-Depth Review & Pricing (' . date('Y') . ')';
@@ -683,11 +678,11 @@ include __DIR__ . '/../header.php';
                     <span class="facts-key">Community Votes</span>
                     <span class="facts-val"><?= (int)$t['upvotes'] ?></span>
                 </div>
-                <?php if (!empty($t['website_url'])): ?>
+                <?php if ($websiteUrl !== null): ?>
                     <div class="facts-row">
                         <span class="facts-key">Domain</span>
-                        <a href="<?= e($t['website_url']) ?>" target="_blank" rel="noopener" class="facts-val" style="color:var(--accent)">
-                            <?= parse_url($t['website_url'], PHP_URL_HOST) ?>
+                        <a href="<?= e($websiteUrl) ?>" target="_blank" rel="noopener" class="facts-val" style="color:var(--accent)">
+                            <?= e($domain) ?>
                         </a>
                     </div>
                 <?php endif; ?>
@@ -800,11 +795,11 @@ include __DIR__ . '/../header.php';
                 <span class="facts-key">Community Votes</span>
                 <span class="facts-val"><?= (int)$t['upvotes'] ?></span>
             </div>
-            <?php if (!empty($t['website_url'])): ?>
+            <?php if ($websiteUrl !== null): ?>
                 <div class="facts-row">
                     <span class="facts-key">Domain</span>
-                    <a href="<?= e($t['website_url']) ?>" target="_blank" rel="noopener" class="facts-val" style="color:var(--accent)">
-                        <?= parse_url($t['website_url'], PHP_URL_HOST) ?>
+                    <a href="<?= e($websiteUrl) ?>" target="_blank" rel="noopener" class="facts-val" style="color:var(--accent)">
+                        <?= e($domain) ?>
                     </a>
                 </div>
             <?php endif; ?>

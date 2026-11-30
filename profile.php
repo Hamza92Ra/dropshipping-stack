@@ -2,6 +2,7 @@
 @define('APP', true);
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/functions.php';
+require_once __DIR__ . '/send-verification.php';
 
 // Must be logged in
 if (!isset($_SESSION['user_id'])) {
@@ -47,25 +48,45 @@ $update_success = false;
 $update_error   = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update_profile'])) {
-    $new_username = trim($_POST['username'] ?? '');
-    $new_email    = trim($_POST['email'] ?? '');
+    $new_username = trim(post_string('username'));
+    $new_email    = trim(post_string('email'));
 
-    if (!$new_username || !$new_email) {
+    if (!csrf_verify()) {
+        $update_error = 'Security check failed. Please refresh and try again.';
+    } elseif (!$new_username || !$new_email) {
         $update_error = 'Username and email are required.';
     } elseif (!filter_var($new_email, FILTER_VALIDATE_EMAIL)) {
         $update_error = 'Invalid email address.';
+    } elseif (strlen($new_username) > 50 || strlen($new_email) > 191) {
+        $update_error = 'Username or email is too long.';
+    } elseif ($new_email !== $user['email'] && !password_verify(post_string('current_password'), $user['password'])) {
+        $update_error = 'Enter your current password to change your email.';
+    } elseif ($new_email !== $user['email'] && !rate_limit('profile-email:' . (int)$user_id, 5, 3600)) {
+        $update_error = 'Too many email changes. Please try again later.';
     } else {
         $conflict = $pdo->prepare("SELECT id FROM users WHERE (email = ? OR username = ?) AND id != ?");
         $conflict->execute([$new_email, $new_username, $user_id]);
         if ($conflict->fetch()) {
             $update_error = 'Username or email already taken by another account.';
         } else {
-            $pdo->prepare("UPDATE users SET username = ?, email = ? WHERE id = ?")
-                ->execute([$new_username, $new_email, $user_id]);
-            $_SESSION['username'] = $new_username;
-            $user['username']     = $new_username;
-            $user['email']        = $new_email;
-            $update_success       = true;
+            if ($new_email !== $user['email']) {
+                $token = bin2hex(random_bytes(32));
+                if (!sendVerificationEmail($new_email, $token)) {
+                    $update_error = 'We could not send a verification email. Your current email is unchanged.';
+                } else {
+                    $pdo->prepare("UPDATE users SET username = ?, email = ?, is_verified = 0, email_verified = 0, verification_token = ?, verification_token_expires = DATE_ADD(NOW(), INTERVAL 24 HOUR) WHERE id = ?")
+                        ->execute([$new_username, $new_email, $token, $user_id]);
+                    logout_session();
+                    header('Location: /resend-verification.php');
+                    exit;
+                }
+            } else {
+                $pdo->prepare("UPDATE users SET username = ? WHERE id = ?")
+                    ->execute([$new_username, $user_id]);
+                $_SESSION['username'] = $new_username;
+                $user['username']     = $new_username;
+                $update_success       = true;
+            }
         }
     }
 }
@@ -75,31 +96,38 @@ $pw_success = false;
 $pw_error   = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['change_password'])) {
-    $current  = $_POST['current_password'] ?? '';
-    $new_pw   = $_POST['new_password'] ?? '';
-    $confirm  = $_POST['confirm_password'] ?? '';
+    $current  = post_string('current_password');
+    $new_pw   = post_string('new_password');
+    $confirm  = post_string('confirm_password');
 
-    if (!password_verify($current, $user['password'])) {
+    if (!csrf_verify()) {
+        $pw_error = 'Security check failed. Please refresh and try again.';
+    } elseif (!password_verify($current, $user['password'])) {
         $pw_error = 'Current password is incorrect.';
-    } elseif (strlen($new_pw) < 8) {
-        $pw_error = 'New password must be at least 8 characters.';
+    } elseif ($policyError = password_policy_error($new_pw)) {
+        $pw_error = $policyError;
     } elseif ($new_pw !== $confirm) {
         $pw_error = 'Passwords do not match.';
     } else {
         $hash = password_hash($new_pw, PASSWORD_DEFAULT);
         $pdo->prepare("UPDATE users SET password = ? WHERE id = ?")->execute([$hash, $user_id]);
+        login_session((int)$user_id, $user['username'], false, $hash);
         $pw_success = true;
     }
 }
 
 // ── Handle account deletion ──────────────────────────────────────────────────
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['delete_account'])) {
+    if (!csrf_verify() || !password_verify(post_string('current_password'), $user['password'])) {
+        http_response_code(403);
+        exit('Security check failed.');
+    }
     $pdo->prepare("DELETE FROM upvotes       WHERE user_id = ?")->execute([$user_id]);
     $pdo->prepare("DELETE FROM user_settings WHERE user_id = ?")->execute([$user_id]);
     $pdo->prepare("DELETE FROM user_roadmap  WHERE user_id = ?")->execute([$user_id]);
     $pdo->prepare("DELETE FROM user_stack    WHERE user_id = ?")->execute([$user_id]);
     $pdo->prepare("DELETE FROM users         WHERE id = ?")->execute([$user_id]);
-    session_destroy();
+    logout_session();
     header('Location: /index.php');
     exit;
 }
@@ -1162,6 +1190,10 @@ include __DIR__ . '/header.php';
                         <input type="email" name="email" class="form-input-styled" value="<?= e($user['email']) ?>" required>
                     </div>
                 </div>
+                <div class="form-field-group">
+                    <label>Current password (required to change email)</label>
+                    <input type="password" name="current_password" class="form-input-styled" autocomplete="current-password">
+                </div>
                 <button type="submit" class="btn-submit-primary">
                     <?= icon('check', '', 15) ?> Save Changes
                 </button>
@@ -1250,14 +1282,17 @@ include __DIR__ . '/header.php';
 
     function confirmDelete() {
         if (confirm('Are you sure you want to permanently delete your account? This cannot be undone.')) {
+            const password = prompt('Enter your current password to confirm deletion:');
+            if (!password) return;
             fetch('/profile.php', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/x-www-form-urlencoded'
                 },
-                body: 'delete_account=1&csrf_token=<?= csrf_token() ?>'
-            }).then(() => {
-                window.location = '/index.php';
+                body: 'delete_account=1&csrf_token=<?= csrf_token() ?>&current_password=' + encodeURIComponent(password)
+            }).then(response => {
+                if (response.ok) window.location = '/index.php';
+                else alert('Account deletion failed. Please check your password.');
             });
         }
     }

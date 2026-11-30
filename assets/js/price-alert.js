@@ -6,10 +6,10 @@ document.addEventListener('DOMContentLoaded', function () {
     document.querySelectorAll('.alert-toggle').forEach(checkbox => {
         checkbox.addEventListener('change', function () {
             const toolId = checkbox.getAttribute('data-tool-id');
-            fetch('price_alerts.php', {
+            fetch('/price-alerts.php', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ tool_id: toolId, enable: checkbox.checked })
+                body: JSON.stringify({ tool_id: toolId, enable: checkbox.checked, csrf_token: document.querySelector('meta[name="csrf-token"]')?.content || '' })
             })
                 .then(res => res.json())
                 .then(data => {

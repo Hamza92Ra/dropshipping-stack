@@ -742,7 +742,7 @@ async function saveStack(data) {
     try {
         await fetch('/save-stack.php', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': document.querySelector('meta[name="csrf-token"]')?.content || '' },
             body: JSON.stringify(data)
         });
     } catch (e) {

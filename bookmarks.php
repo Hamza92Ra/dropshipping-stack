@@ -3,7 +3,6 @@
 // bookmarks.php — AJAX endpoint for saving/removing tool bookmarks
 // ============================================================
 
-session_start();
 header('Content-Type: application/json');
 
 require_once __DIR__ . '/config.php';
@@ -19,6 +18,11 @@ $raw = file_get_contents('php://input');
 $data = json_decode($raw, true) ?? $_POST;
 $tool_id = isset($data['tool_id']) ? (int) $data['tool_id'] : 0;
 $action = $data['action'] ?? 'toggle';
+if ($action !== 'list' && (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || !csrf_valid($data['csrf_token'] ?? null))) {
+    http_response_code(403);
+    echo json_encode(['success' => false, 'error' => 'invalid_csrf']);
+    exit;
+}
 
 if ($tool_id <= 0 && $action !== 'list') {
     http_response_code(400);

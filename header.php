@@ -136,7 +136,7 @@ $og_img_val   = !empty($og_image)
             {
               "@type": "ListItem",
               "position": <?= $bcIndex ?>,
-              "name": <?= json_encode($bc['name'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?>,
+              "name": <?= json_encode($bc['name'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) ?>,
               "item": "<?= e($bcItemUrl) ?>"
             }<?= $bcIndex < $bcCount ? ',' : '' ?>
             <?php endforeach; ?>
@@ -144,7 +144,7 @@ $og_img_val   = !empty($og_image)
         }
         <?php endif; ?>
         <?php if (!empty($structured_data) && is_array($structured_data)): ?>
-        ,<?= json_encode($structured_data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT) ?>
+        ,<?= json_encode($structured_data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_PRETTY_PRINT) ?>
         <?php endif; ?>
       ]
     }

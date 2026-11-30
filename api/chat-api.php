@@ -11,34 +11,45 @@
  * Two changes from your original version:
  *   1. AUTH GATE — only logged-in users get a response.
  *   2. GENERAL FALLBACK — instead of a canned "I'm not sure" message,
- *      unmatched questions are now sent to Claude, along with a summary
+ *      unmatched questions can be sent to Groq, along with a summary
  *      of your live tool catalog so it stays grounded in real data.
  */
-if (session_status() === PHP_SESSION_NONE) {
-    session_start();
-}
-
-header('Content-Type: application/json');
-// NOTE: '*' does not work with cookie-based (credentialed) requests.
-// If the widget lives on the same domain as this script, delete the next
-// two lines entirely. If it's cross-origin, replace '*' with your exact
-// site origin (e.g. https://yourdomain.com) and keep the credentials header.
+header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store');
 $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
-if ($origin) {
+
+$allowedOrigins = [
+    'https://hdropshipping.com',
+    'https://www.hdropshipping.com'
+];
+
+header('Vary: Origin', false);
+
+if ($origin !== '') {
+    if (!in_array($origin, $allowedOrigins, true)) {
+        http_response_code(403);
+        exit;
+    }
+
     header('Access-Control-Allow-Origin: ' . $origin);
-} else {
-    header('Access-Control-Allow-Origin: https://hdropshipping.com');
+    header('Access-Control-Allow-Credentials: true');
 }
-header('Access-Control-Allow-Credentials: true');
 
-require __DIR__ . '/db-config.php';
-require __DIR__ . '/llm-config.php'; // new file — holds your free Groq API key
+$method = $_SERVER['REQUEST_METHOD'];
+if ($method === 'OPTIONS') {
+    header('Access-Control-Allow-Methods: POST, OPTIONS');
+    header('Access-Control-Allow-Headers: Content-Type, X-CSRF-Token');
+    http_response_code(204);
+    exit;
+}
+if ($method !== 'POST') {
+    header('Allow: POST, OPTIONS');
+    http_response_code(405);
+    echo json_encode(['error' => 'Use POST to send a message.']);
+    exit;
+}
 
-// ---------------------------------------------------------------
-// AUTH GATE — only registered, logged-in users can use the chatbot
-// Adjust 'user_id' below if your login code stores the session under a
-// different key.
-// ---------------------------------------------------------------
+require_once __DIR__ . '/../config.php';
 if (empty($_SESSION['user_id'])) {
     http_response_code(401);
     echo json_encode([
@@ -47,10 +58,53 @@ if (empty($_SESSION['user_id'])) {
     ]);
     exit;
 }
+$userId = (int) $_SESSION['user_id'];
+$validCsrf = csrf_valid($_SERVER['HTTP_X_CSRF_TOKEN'] ?? null);
+session_write_close();
+if (!$validCsrf) {
+    http_response_code(403);
+    echo json_encode(['reply' => 'Please refresh the page and try again.']);
+    exit;
+}
+if (!rate_limit('chat-user:' . $userId, 10, 60)) {
+    http_response_code(429);
+    echo json_encode(['reply' => 'Too many messages. Please try again in a minute.']);
+    exit;
+}
+if (strtolower(trim(explode(';', $_SERVER['CONTENT_TYPE'] ?? '')[0])) !== 'application/json') {
+    http_response_code(415);
+    echo json_encode(['reply' => 'Send the request as JSON.']);
+    exit;
+}
 
-$input = json_decode(file_get_contents('php://input'), true);
+$maxBodyBytes = 32768;
+$rawInput = false;
+if ((int) ($_SERVER['CONTENT_LENGTH'] ?? 0) <= $maxBodyBytes) {
+    $inputStream = fopen('php://input', 'rb');
+    if ($inputStream !== false) {
+        $rawInput = stream_get_contents($inputStream, $maxBodyBytes + 1);
+        fclose($inputStream);
+    }
+}
+if ($rawInput === false || strlen($rawInput) > $maxBodyBytes) {
+    http_response_code(413);
+    echo json_encode(['error' => 'The request is too large.']);
+    exit;
+}
+$input = json_decode($rawInput, true);
+if (!is_array($input) || (isset($input['message']) && !is_string($input['message']))) {
+    http_response_code(400);
+    echo json_encode(['error' => 'Send a JSON object with a text message.']);
+    exit;
+}
 $message = trim($input['message'] ?? '');
 $history = is_array($input['history'] ?? null) ? $input['history'] : [];
+
+if (strlen($message) > 4000) {
+    http_response_code(400);
+    echo json_encode(['error' => 'The message is too long.']);
+    exit;
+}
 
 if ($message === '') {
     echo json_encode(['reply' => "What would you like to know about dropshipping tools?"]);
@@ -61,7 +115,6 @@ if ($message === '') {
 // load tools live from the database (active ones only)
 // ---------------------------------------------------------------
 try {
-    $pdo = ds_get_pdo();
     $stmt = $pdo->query("
         SELECT t.name, t.slug, t.tagline, t.description, t.pros, t.cons,
                t.commission, t.price_type, t.price_from, t.rating, t.review_count,
@@ -72,7 +125,9 @@ try {
         WHERE t.is_active = 1
     ");
     $tools = $stmt->fetchAll();
-} catch (Exception $e) {
+} catch (Throwable $e) {
+    error_log('Chat catalog request failed: ' . get_class($e));
+    http_response_code(503);
     echo json_encode(['reply' => "I'm having trouble reaching the tool database right now — please try again shortly."]);
     exit;
 }
@@ -159,6 +214,11 @@ function buildCatalogSummary($tools)
  */
 function askLLM($message, $history, $tools)
 {
+    $apiKey = getenv('GROQ_API_KEY');
+    if (!$apiKey || !function_exists('curl_init')) {
+        return "I can help with tools in our directory. General questions are unavailable right now.";
+    }
+
     $catalog = buildCatalogSummary($tools);
 
     $systemPrompt = "You are the assistant embedded on a dropshipping tools comparison website. "
@@ -173,9 +233,11 @@ function askLLM($message, $history, $tools)
     $recentHistory = array_slice($history, -6);
     $messages = [['role' => 'system', 'content' => $systemPrompt]];
     foreach ($recentHistory as $turn) {
+        if (!is_array($turn)) continue;
         $role = $turn['role'] ?? '';
         $content = $turn['content'] ?? '';
-        if (in_array($role, ['user', 'assistant'], true) && $content !== '') {
+        if (in_array($role, ['user', 'assistant'], true) && is_string($content)
+            && $content !== '' && strlen($content) <= 4000) {
             $messages[] = ['role' => $role, 'content' => $content];
         }
     }
@@ -193,29 +255,22 @@ function askLLM($message, $history, $tools)
         CURLOPT_POST => true,
         CURLOPT_HTTPHEADER => [
             'Content-Type: application/json',
-            'Authorization: Bearer ' . GROQ_API_KEY,
+            'Authorization: Bearer ' . $apiKey,
         ],
         CURLOPT_POSTFIELDS => $payload,
-        CURLOPT_TIMEOUT => 30,
+        CURLOPT_CONNECTTIMEOUT => 5,
+        CURLOPT_TIMEOUT => 25,
     ]);
     $response = curl_exec($ch);
-    $curlErr = curl_error($ch);
+    $curlErr = curl_errno($ch);
     $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
     curl_close($ch);
-    if ($httpCode !== 200) {
-        error_log('Groq API error: HTTP ' . $httpCode . ' | ' . $response);
-        return "I'm having trouble reaching my brain right now — please try again in a moment.";
-    }
-
-    if ($curlErr || !$response) {
-        // TEMPORARY: logs the real reason to your PHP error log so we can
-        // diagnose it. Remove this error_log line once it's working.
-        error_log('Groq curl failure: ' . $curlErr . ' | HTTP code: ' . $httpCode);
-        return "I'm having trouble reaching my brain right now — please try again in a moment.";
-    }
-
     if ($httpCode === 429) {
         return "I'm getting a lot of questions right now and hit my free-tier limit — please try again in a minute.";
+    }
+    if ($curlErr || $httpCode !== 200 || !$response) {
+        error_log('Groq request failed: HTTP ' . $httpCode . ', curl error ' . $curlErr);
+        return "I'm having trouble reaching my brain right now — please try again in a moment.";
     }
 
     $data = json_decode($response, true);
@@ -344,7 +399,7 @@ if (preg_match('/\b(commission|affiliate|earn)\b/i', $lower)) {
 }
 
 // ---------------------------------------------------------------
-// 10. general fallback — anything else goes to Claude, grounded in
+// 10. general fallback — anything else goes to Groq, grounded in
 //     the live tool catalog above.
 // ---------------------------------------------------------------
 echo json_encode(['reply' => askLLM($message, $history, $tools)]);

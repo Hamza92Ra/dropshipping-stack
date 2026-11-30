@@ -6,13 +6,6 @@ require_once __DIR__ . '/functions.php';
 $logged_in = isset($_SESSION['user_id']);
 $user_id   = $logged_in ? (int)$_SESSION['user_id'] : 0;
 
-// Local preview parameter for automated testing and screenshots
-if (!empty($_GET['as_user']) && in_array($_SERVER['REMOTE_ADDR'] ?? '', ['127.0.0.1', '::1', 'localhost'], true)) {
-    $_SESSION['user_id'] = (int)$_GET['as_user'];
-    $logged_in = true;
-    $user_id = (int)$_SESSION['user_id'];
-}
-
 // ── User Data for Logged-In Personal Dashboard ──────────────────────────────
 $user = null;
 $first_name = 'Friend';

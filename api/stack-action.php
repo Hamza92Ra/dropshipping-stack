@@ -13,6 +13,11 @@ if (!isset($_SESSION['user_id'])) {
 $user_id = (int)$_SESSION['user_id'];
 $raw = file_get_contents('php://input');
 $data = json_decode($raw, true) ?? $_POST;
+if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || !csrf_valid($data['csrf_token'] ?? null)) {
+    http_response_code(403);
+    echo json_encode(['success' => false, 'error' => 'invalid_csrf']);
+    exit;
+}
 
 $action = $data['action'] ?? '';
 $tool_id = (int)($data['tool_id'] ?? 0);

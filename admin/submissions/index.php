@@ -28,10 +28,10 @@ include __DIR__ . '/../partials/head.php';
                     <tr><th>Tool</th><th>URL</th><th>Plan</th><th>Contact</th><th>Date</th><th>Status</th><th>Actions</th></tr>
                 </thead>
                 <tbody>
-                    <?php foreach ($subs as $s): ?>
+                    <?php foreach ($subs as $s): $url = external_web_url($s['website_url']); ?>
                     <tr>
                         <td><strong><?= e($s['tool_name']) ?></strong><br><span style="font-size:12px;color:var(--muted)"><?= e(substr($s['description'],0,80)) ?></span></td>
-                        <td><a href="<?= e($s['website_url']) ?>" target="_blank" style="color:var(--accent);font-size:12px"><?= e(parse_url($s['website_url'],PHP_URL_HOST)) ?></a></td>
+                        <td><?php if ($url !== null): ?><a href="<?= e($url) ?>" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-size:12px"><?= e(parse_url($url, PHP_URL_HOST)) ?></a><?php else: ?>Invalid website URL<?php endif; ?></td>
                         <td><span style="font-size:11px;font-weight:600;color:<?= $s['plan']==='featured'?'var(--amber)':'var(--muted)' ?>"><?= ucfirst($s['plan']) ?></span></td>
                         <td style="font-size:12px"><?= e($s['contact_email']) ?></td>
                         <td style="font-size:12px"><?= date('M j', strtotime($s['created_at'])) ?></td>

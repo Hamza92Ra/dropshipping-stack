@@ -1,93 +1,22 @@
-// sw.js — Progressive Service Worker for DropshippingStack
-const SW_VERSION = 'v1.0.0';
-const SW_ENABLED = true; // Set to false to unregister immediately on all clients
-const CACHE_NAME = `dstack-static-${SW_VERSION}`;
-
-// Precache key assets
-const PRECACHE_URLS = [
-  '/assets/fonts/plus-jakarta-sans-latin.woff2',
-  '/assets/img/logos/placeholder.svg',
-  '/favicon.ico'
-];
-
-self.addEventListener('install', (event) => {
-  if (!SW_ENABLED) {
-    self.skipWaiting();
-    return;
-  }
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(PRECACHE_URLS).catch(() => {});
-    }).then(() => self.skipWaiting())
-  );
-});
+// The worker supplies an offline screen for public navigation. The browser
+// handles assets directly so it can respect their normal HTTP cache headers.
+self.addEventListener('install', (event) => event.waitUntil(self.skipWaiting()));
 
 self.addEventListener('activate', (event) => {
-  if (!SW_ENABLED) {
-    event.waitUntil(
-      self.registration.unregister().then(() => {
-        return caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k))));
-      })
-    );
-    return;
-  }
   event.waitUntil(
-    caches.keys().then((keys) => {
-      return Promise.all(
-        keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))
-      );
-    }).then(() => self.clients.claim())
+    caches.keys().then((keys) => Promise.all(
+      keys.filter((key) => key.startsWith('dstack-static-')).map((key) => caches.delete(key))
+    )).then(() => self.clients.claim())
   );
 });
 
 self.addEventListener('fetch', (event) => {
-  if (!SW_ENABLED) return;
   const request = event.request;
-  if (request.method !== 'GET') return;
-
   const url = new URL(request.url);
+  if (url.origin !== self.location.origin || request.method !== 'GET' || request.mode !== 'navigate') return;
+  if (url.pathname !== '/' && !/^\/(tool\/|category\/)/.test(url.pathname)) return;
 
-  // Skip admin, api, logout, go.php
-  if (
-    url.pathname.startsWith('/admin') ||
-    url.pathname.startsWith('/api') ||
-    url.pathname.includes('/logout') ||
-    url.pathname.includes('go.php')
-  ) {
-    return;
-  }
-
-  // Static Assets (Cache-First for versioned assets, dist, logos, fonts)
-  if (
-    url.pathname.startsWith('/assets/') ||
-    url.pathname.endsWith('.woff2') ||
-    url.pathname.endsWith('.png') ||
-    url.pathname.endsWith('.webp') ||
-    url.pathname.endsWith('.svg') ||
-    url.pathname.endsWith('.ico')
-  ) {
-    event.respondWith(
-      caches.match(request).then((cached) => {
-        if (cached) return cached;
-        return fetch(request).then((response) => {
-          if (response && response.status === 200) {
-            const clone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
-          }
-          return response;
-        });
-      })
-    );
-    return;
-  }
-
-  // HTML Pages (Network-First with offline fallback)
-  if (request.mode === 'navigate' || request.headers.get('accept')?.includes('text/html')) {
-    event.respondWith(
-      fetch(request).catch(() => {
-        return caches.match(request).then((cached) => {
-          if (cached) return cached;
-          return new Response(
+  event.respondWith(fetch(request).catch(() => new Response(
             `<!DOCTYPE html>
             <html lang="en">
             <head>
@@ -110,10 +39,6 @@ self.addEventListener('fetch', (event) => {
               </div>
             </body>
             </html>`,
-            { headers: { 'Content-Type': 'text/html' } }
-          );
-        });
-      })
-    );
-  }
+    { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } }
+  )));
 });
